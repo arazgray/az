@@ -47,7 +47,7 @@ After installation:
 az
 ```
 
-> **Update checks:** `az` automatically checks the main repository for newer releases when it starts. When one is found, a dialog offers a one-click **Update and restart** (with a success notice and restart button) instead of a command to retype. Checks are skipped when offline. Set `AZ_NO_UPDATE_CHECK=1` to disable update checks.
+> **Update checks:** `az` opens immediately and checks for updates in the background. When a newer version is available, the status bar lets you know. Press `Alt+U` to review **Update and restart**. Set `AZ_NO_UPDATE_CHECK=1` to turn off automatic checks.
 
 ---
 
@@ -70,13 +70,13 @@ right one for your OS + CPU.
 ### Debian / Ubuntu
 
 ```sh
-sudo dpkg -i az_4.9.0_amd64.deb
+sudo dpkg -i az_4.10.0_amd64.deb
 ```
 
 ARM (Raspberry Pi, Ampere, AWS Graviton):
 
 ```sh
-sudo dpkg -i az_4.9.0_arm64.deb
+sudo dpkg -i az_4.10.0_arm64.deb
 ```
 
 ### Arch Linux (AUR)
@@ -94,17 +94,17 @@ account — steps are in `dist/aur/README.md`.
 
 ```sh
 # Fedora / RHEL / CentOS:
-sudo dnf install ./az-4.9.0-1.x86_64.rpm
+sudo dnf install ./az-4.10.0-1.x86_64.rpm
 # or, without a network solver:
-sudo rpm -i az-4.9.0-1.x86_64.rpm
+sudo rpm -i az-4.10.0-1.x86_64.rpm
 # openSUSE:
-sudo zypper install ./az-4.9.0-1.x86_64.rpm
+sudo zypper install ./az-4.10.0-1.x86_64.rpm
 ```
 
 ### Arch / Alpine / other Linux (generic tarball)
 
 ```sh
-tar -xzf az-4.9.0-linux-amd64.tar.gz
+tar -xzf az-4.10.0-linux-amd64.tar.gz
 sudo install -m755 az /usr/local/bin/az
 ```
 
@@ -117,8 +117,8 @@ brew install arazgray/tap/az
 Or manually from the release tarball:
 
 ```sh
-tar -xzf az-4.9.0-macos-arm64.tar.gz   # Apple Silicon
-# tar -xzf az-4.9.0-macos-amd64.tar.gz # Intel
+tar -xzf az-4.10.0-macos-arm64.tar.gz   # Apple Silicon
+# tar -xzf az-4.10.0-macos-amd64.tar.gz # Intel
 mkdir -p ~/.local/bin
 install -m755 az ~/.local/bin/az
 ```
@@ -450,18 +450,18 @@ Ctrl+P → set [Language]
 
 ---
 
-## What's New in 4.9
+## What's New in 4.10
 
-Version 4.9 brings the latest interface improvements and gathers the user-facing features added throughout the 4.x series.
+Save without silently overwriting external edits, review project-wide changes before applying them, and pick up where you left off with Recent Files and independent recovery snapshots. The workspace now follows `.editorconfig` and `.gitignore`, and the compact layout makes more room for your text.
 
 ### Interface and editing
 
 * The project root now shares the tab row; tree entries start directly beneath it.
-* Click the status bar's `tree shown/hidden`, `autosave:on/off`, and `tabs` / `spaces:4` chips to change those settings.
+* Click the status bar's `tree shown/hidden`, `autosave:on/off`, and `tabs` / `spaces:N` chips to change those settings.
 * Open the author and contact dialog from the command palette with `Author`, `Contact`, or `Support`.
 * Create, open, rename, and delete project files and folders from the tree and context menus.
 * Use up to nine visible tabs, `Alt+1–9` to switch between them, and keyboard shortcuts for palette actions.
-* Automatic indentation, selectable Tabs or 4 spaces, and re-indent selected text or a full file.
+* Automatic indentation from `.editorconfig`, a Tabs/Spaces override, and re-indent for selected text or a full file.
 * Automatic bracket pairs and HTML closing tags, selection wrapping, whole-line deletion, and 400-step undo/redo.
 * Autosave for open files, large-file editing, and session restoration with recovery for unsaved work.
 * Prompts support cursor movement and recent-answer history; password entries are excluded.
@@ -469,7 +469,7 @@ Version 4.9 brings the latest interface improvements and gathers the user-facing
 ### Navigation and search
 
 * Fuzzy Quick Open for files, symbols, and `file:line` locations.
-* Find and replace in the current file or across a project, plus Find in Files.
+* In-file Find with match highlighting, previewable Replace in Files, and Find in Files.
 * Case-insensitive search by default; prefix a query with `%` for case-sensitive matching.
 * `Ctrl+Tab` to cycle all tabs; `Ctrl+K` opens searchable keyboard shortcuts.
 
@@ -484,7 +484,7 @@ Version 4.9 brings the latest interface improvements and gathers the user-facing
 * Word wrap and RTL editing, with tab- and wide-character-aware cursor placement.
 * Truecolor, mouse selection and menus, horizontal/vertical scrollbars, and terminal-state restoration.
 * System clipboard integration with OSC52 fallback and bracketed paste up to 5 MB.
-* Atomic saves, CRLF preservation, recovery files, and password-assisted saves for protected files.
+* Atomic saves with conflict detection, CRLF and symlink preservation, read-only binary previews, and password-assisted saves for protected files.
 
 ### Setup and updates
 

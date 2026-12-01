@@ -1,4 +1,4 @@
-# AGENTS.md — AI Agent Guide for `az` 4.9
+# AGENTS.md — AI Agent Guide for `az` 4.10
 
 > Read this before editing. `az` is a single-binary Rust TUI editor (zero crates). Keep changes small, test with `cargo test`, never break raw-mode cleanup.
 
@@ -6,7 +6,7 @@
 
 - Lang: Rust 2021, no dependencies (`Cargo.toml` only package + release profile).
 - Entry: `src/main.rs` (~9800 lines) + `src/plugins/*.rs` (153 files: 151 languages + `plain.rs` + `example.rs` skeleton). Plain (`.txt` and the fallback) colors brackets (`()` blue, `[]` yellow, `{}` magenta) plus orange digits/punctuation, and stripes rows with `BG` / `BG_FLOAT`. Other modes stay on `BG`.
-- Build: `cargo check` (fast), `cargo test` (98 tests, 1 ignored Wayland roundtrip), `cargo build` / `cargo build --release`, `./build.sh` (installs `~/.local/bin/az` and `/usr/local/bin/az`).
+- Build: `cargo check`, `cargo test` (Wayland roundtrip stays ignored), `cargo build` / `cargo build --release`, `./build.sh` (installs `~/.local/bin/az` and `/usr/local/bin/az`).
 - Run: `./target/debug/az --help`, `./target/debug/az file:line`.
 - License: WTFPL (matches README; `Cargo.toml` fixed from MIT).
 - State: `$XDG_STATE_HOME/az-rust` or `~/.local/state/az-rust` (`session-*.txt`, `settings.txt`, `recovery/*.rec`).
@@ -60,6 +60,9 @@ src/plugins/mod.rs   // facade: from_word/from_path, tree_color, highlight_segme
                      // completion_context/items, extract_symbols, string utils
   php.rs | html.rs | css.rs | javascript.rs | blade.rs | example.rs
 src/wayland_clip.rs  // ext-data-control clipboard; `az --clipboard-hold` serves a copy
+src/disk.rs          // file identities, byte fingerprints and write preconditions
+src/workspace.rs     // shared ignore rules and EditorConfig indentation
+src/terminal_guard.rs // Unix terminal watchdog for cleanup on abnormal exit
 ```
 
 Rendering: immediate-mode ANSI, `render()` each keystroke + each minute (clock). `read_terminal_size()` via ioctl then `stty size` then env. Each content row starts with LRM, and the tree, gutter, and editor text are bidi isolates. An RTL line on a row with no tree filename must not mirror into the sidebar. Word wrap (`word_wrap`) folds via `wrap_segments()` into `render_content_wrapped()`; RTL (`rtl`) right-aligns in `RLI...PDI` with mirrored caret/click.
@@ -71,13 +74,14 @@ Mouse: the tree root is rendered in the left cell area of tab row 3; child rows 
 ## 3. Critical Invariants (do not break)
 
 1. **Cols are byte indices.** Always `clamp_char_boundary()` after arithmetic. Use `prev/next_char_boundary()`, never `col±1` on UTF-8. Tests cover this indirectly.
-2. **Raw mode must restore.** `enable_raw_mode()` saves `stty -g`, `cleanup()` restores or `stty sane`, plus `\x1b[?1002l \x1b[?1006l \x1b[?1000l \x1b[?2004l \x1b[0m \x1b[?25h \x1b[?1049l`. Every early return in `run()` must call `cleanup()`.
+2. **Raw mode must restore.** On Unix, arm the terminal watchdog before changing `stty`. `cleanup()` restores the captured settings and exits the alternate screen, then disarms the watchdog; the watchdog also restores them if the editor process dies. Keep normal quit and process-group SIGTERM covered by `scripts/test_terminal.py`.
 3. **`0x08` duality.** `Ctrl+H` == Backspace on some terms. Rule: in `Focus::Editor`, `0x08` falls through to editor backspace; in `Tree`, toggles sidebar. Don't re-add global `0x08` → toggle unconditionally.
 4. **`absolute_path()` must stay absolute.** Resolves against CWD + lexical `..` normalisation without FS access (supports new files). Session/recovery hashes depend on it.
 5. **History byte positions.** `apply_insert/delete` mutate `lines` + set `cursor=start`. `undo()` iterates `ops.rev()`, `redo()` forward. `mark_edited()` bumps `revision` (monotonic — do not decrement it; that breaks redo). `modified` is `buffer_hash(lines) != saved_hash`. Undo back to the saved text clears the dirty flag. `col_offset` is a visual column (`fit_visual_offset`), not a byte index.
 6. **No crates.** Std only (`fs`, `io`, `env`, `process::Command` for `date`, raw `ioctl` FFI). Don't add deps without discussion.
 7. **Picker widths.** Clamp to `cols-2`. Narrow terminals (30 cols) must not overflow. See `simple_picker_string()`.
-8. **Skip lists must stay in sync.** `add_tree_rows()` + `collect_quick_open_files()` both skip `.git node_modules vendor .idea .vscode target dist build __pycache__ .next .nuxt`. Update both together.
+8. **Skip rules must stay in sync.** Tree and project scans share `workspace::Ignore`, including the in-workspace `.gitignore` cascade and generated directory defaults. Toggle Include ignored through the palette; `.git` itself stays hidden.
+9. **Writes must validate their baseline.** Manual save and autosave share `checked_save`; bulk replacement applies only the chosen ranges from its preview and revalidates each file before rename. Do not make read-only binary previews writable.
 
 ## 4. Plugin API (add language in 15 min)
 
@@ -117,6 +121,7 @@ See `PLUGIN_GUIDE.md` JavaScript wiring example. Keep highlighting line-local (n
 cargo check   # fast gate
 cargo test    # 88 tests (87 run, 1 ignored Wayland roundtrip): cli_path, absolute, quick_open parse, html auto-close, find, escape, search %, navigation keys, plugins, bashrc/shebang, mouse SGR + click-col, replace counting, menu geometry, Ctrl+Shift+H, word range, Ctrl+K + shortcuts, OSC52, legacy mouse, wheel pan, paste, sudo message, wayland socketpair, tab window, visual scroll, vertical scrollbar, wrap, dirty-hash, CRLF, welcome logo, dialog chrome, plain stripes, rtl tree isolate, wrap/rtl toggles + rendering, autosave/indent palette + settings, reindent-format, palette-shortcut-coverage, alt-keys, cli-flags, restart-exe
 cargo build   # debug binary ./target/debug/az
+python3 scripts/test_terminal.py   # real POSIX PTY, isolated workspaces/state
 ```
 
 Add tests for pure fns (`parse_*`, `find_in_line`, `quick_score`, `escape_state`, plugin `segments/symbols`, `last_unclosed_tag`). TUI `Editor` methods need terminal — test logic via extracted pure helpers, not `Editor::new()` with FS side-effects.

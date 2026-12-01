@@ -68,7 +68,14 @@ jobs:
 
       - name: Build (release)
         shell: bash
-        run: cargo build --release --target "${{ matrix.target }}"
+        run: cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Test editor (Unix)
+        if: matrix.family != 'windows'
+        shell: bash
+        run: |
+          cargo test --locked --target "${{ matrix.target }}"
+          python3 scripts/test_terminal.py "target/${{ matrix.target }}/release/az"
 
       - name: Stage binary (unix)
         if: matrix.family != 'windows'
@@ -135,6 +142,8 @@ jobs:
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/')
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -150,6 +159,9 @@ jobs:
           find . -type f \( -name 'az-*.tar.gz' -o -name 'az_*.deb' -o -name 'az-*.rpm' -o -name 'az-*.exe' \) -execdir sha256sum {} + > SHA256SUMS.txt || true
           cat SHA256SUMS.txt || true
 
+      - name: Release notes
+        run: awk '/^## / { if (seen++) exit; next } seen' CHANGELOG.md > release-notes.md
+
       - name: GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -160,3 +172,4 @@ jobs:
             artifacts/**/az-*.exe
             artifacts/SHA256SUMS.txt
           generate_release_notes: true
+          body_path: release-notes.md

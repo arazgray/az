@@ -6,10 +6,11 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
@@ -17,7 +18,10 @@ use std::os::raw::{c_int, c_ulong, c_ushort};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod disk;
 mod plugins;
+mod terminal_guard;
+mod workspace;
 #[cfg(unix)]
 mod wayland_clip;
 /// Windows has no Wayland compositor: clipboard falls back to tools + OSC52.
@@ -62,6 +66,9 @@ const QUICK_OPEN_LIMIT: usize = 2500;
 const PROJECT_SEARCH_LIMIT: usize = 80;
 const REPLACE_MATCH_LIMIT: usize = 10_000;
 const HUGE_SCAN_LIMIT: usize = 20_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveCheck { Written, Unchanged, Conflict }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyntaxMode {
@@ -245,6 +252,16 @@ struct HistoryEntry {
 }
 
 struct Tab {
+    id: String,
+    disk: Option<disk::Version>,
+    disk_unknown: bool,
+    conflict: bool,
+    read_only: bool,
+    last_edit: Option<Instant>,
+    last_recovery: Option<Instant>,
+    recovery_revision: Option<u64>,
+    project_indent: workspace::Indentation,
+    indent_override: Option<bool>,
     path: Option<PathBuf>,
     name: String,
     lines: Vec<String>,
@@ -266,11 +283,52 @@ struct Tab {
     crlf: bool,
 }
 
+struct ReplaceFile {
+    path: PathBuf,
+    version: disk::Version,
+    ranges: Vec<std::ops::Range<usize>>,
+    snippets: Vec<String>,
+    selected: bool,
+}
+
+#[derive(Default)]
+struct ReplacePlan {
+    files: Vec<ReplaceFile>,
+    dirty: usize,
+    unsupported: usize,
+    errors: usize,
+    capped: bool,
+}
+
+impl ReplacePlan {
+    fn skip_summary(&self) -> String {
+        let mut out = String::new();
+        if self.capped { out.push_str(" · Limit reached"); }
+        if self.dirty > 0 { out.push_str(&format!(" · {} unsaved", self.dirty)); }
+        if self.unsupported > 0 { out.push_str(&format!(" · {} large/binary", self.unsupported)); }
+        if self.errors > 0 { out.push_str(&format!(" · {} unreadable", self.errors)); }
+        out
+    }
+}
+
 impl Tab {
     fn empty() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let id = format!("{}-{time}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
         let lines = vec![String::new()];
         let saved_hash = buffer_hash(&lines);
         Self {
+            id,
+            disk: None,
+            disk_unknown: false,
+            conflict: false,
+            read_only: false,
+            last_edit: None,
+            last_recovery: None,
+            recovery_revision: None,
+            project_indent: workspace::Indentation::default(),
+            indent_override: None,
             path: None,
             name: "Untitled".to_string(),
             lines,
@@ -290,34 +348,42 @@ impl Tab {
     }
 
     fn from_path(path: PathBuf) -> io::Result<Self> {
-        let bytes = fs::read(&path)?;
+        let (disk, bytes) = disk::read(&path)?;
+        if disk.is_none() { return Err(io::ErrorKind::NotFound.into()); }
+        let mut tab = Self::empty();
+        tab.load_bytes(disk, &bytes);
+        tab.name = path.file_name().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
+        tab.set_path(path);
+        Ok(tab)
+    }
+
+    fn set_path(&mut self, path: PathBuf) {
+        self.project_indent = workspace::indentation(&path);
+        self.path = Some(path);
+    }
+
+    fn load_bytes(&mut self, disk: Option<disk::Version>, bytes: &[u8]) {
         let large_file = bytes.len() >= 2 * 1024 * 1024;
         let crlf = bytes.windows(2).any(|w| w == b"\r\n");
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        let name = path.file_name().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
-        let saved_hash = buffer_hash(&lines);
-        Ok(Self {
-            path: Some(path),
-            name,
-            lines,
-            cursor: Pos { line: 0, col: 0 },
-            row_offset: 0,
-            col_offset: 0,
-            modified: false,
-            revision: 0,
-            saved_revision: 0,
-            saved_hash,
-            syntax_mode: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            large_file,
-            crlf,
-        })
+        let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n");
+        self.lines = text.split('\n').map(str::to_string).collect();
+        self.cursor.line = self.cursor.line.min(self.lines.len() - 1);
+        self.cursor.col = clamp_char_boundary(&self.lines[self.cursor.line], self.cursor.col);
+        self.row_offset = self.row_offset.min(self.lines.len() - 1);
+        self.saved_hash = buffer_hash(&self.lines);
+        self.saved_revision = self.revision;
+        self.modified = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.disk = disk;
+        self.disk_unknown = false;
+        self.read_only = !disk::is_text(bytes);
+        self.conflict = false;
+        self.last_edit = None;
+        self.last_recovery = None;
+        self.recovery_revision = None;
+        self.large_file = large_file;
+        self.crlf = crlf;
     }
 
     fn syntax(&self) -> SyntaxMode {
@@ -398,6 +464,8 @@ struct Editor {
     tab_index: usize,
     running: bool,
     original_stty: String,
+    terminal_active: bool,
+    terminal_watchdog: Option<terminal_guard::Watchdog>,
     message: String,
     clipboard: String,
     last_find: String,
@@ -418,7 +486,6 @@ struct Editor {
     indent_hitbox: Option<(usize, usize)>,
     tree_hitbox: Option<(usize, usize)>,
     selection_anchor: Option<Pos>,
-    show_welcome: bool,
     hide_initial_untitled: bool,
     alt_tab_hints_until: Option<Instant>,
     autocomplete_visible: bool,
@@ -427,7 +494,7 @@ struct Editor {
     autocomplete_line: usize,
     autocomplete_start_col: usize,
     autocomplete_prefix: String,
-    last_recovery_write: HashMap<String, Instant>,
+    last_disk_poll: Option<Instant>,
     cached_clock_minute: u64,
     cached_clock_text: String,
     last_tree_click_time: Option<Instant>,
@@ -440,7 +507,8 @@ struct Editor {
     rendered_message_is_error: bool,
     status_flash_until: Option<Instant>,
     pending_input: VecDeque<u8>,
-    pending_update: Option<String>,
+    update_check: Option<(Child, bool)>,
+    update_available: Option<String>,
     /// Last copy was confirmed by a clipboard tool or the compositor.
     /// An OSC52-only copy leaves this false so paste keeps the editor text.
     clipboard_verified: bool,
@@ -480,6 +548,12 @@ struct Editor {
     cli_flags: CliFlags,
     /// Last autosave write per file path (throttles one write/sec per file).
     last_autosave_write: HashMap<String, Instant>,
+    word_stats: Option<(String, u64, usize)>,
+    suppress_exit_recovery: bool,
+    include_ignored: bool,
+    compact_sidebar_restore: Option<bool>,
+    recent_files: Vec<PathBuf>,
+    find_highlights: Vec<(Pos, Pos)>,
 }
 
 fn main() {
@@ -496,13 +570,10 @@ fn main() {
         return;
     }
     let mut editor = Editor::new(args);
-    // Check GitHub for a newer release before taking over the terminal.
-    // Slow/offline networks fail silently (short curl timeout); the notice
-    // is shown as a modal inside run().
-    editor.pending_update = check_for_updates();
     if let Err(err) = editor.run() {
         let _ = editor.cleanup();
         eprintln!("az: {err}");
+        std::process::exit(1);
     }
 }
 
@@ -527,7 +598,7 @@ fn print_help() {
     println!("  --rtl / --no-rtl              RTL mode on/off (Alt+R)");
     println!();
     println!("KEYS:");
-    println!("  Ctrl+S save, Ctrl+O quick open, Ctrl+P commands, Ctrl+F find dialog, Ctrl+L find next,");
+    println!("  Ctrl+S save, Ctrl+O quick open, Ctrl+P commands, Ctrl+F find bar, Ctrl+L find next,");
     println!("  Ctrl+Shift+O find in files (%Foo = case-sensitive), Ctrl+R search & replace, Ctrl+G go to line,");
     println!("  Ctrl+Shift+H replace in files, Ctrl+E end of line, Ctrl+Home/End or Alt+Up/Down top/bottom,");
     println!("  Ctrl+T tree focus, Ctrl+H tree hide (tree), Ctrl+D close tab, Ctrl+N new empty tab,");
@@ -535,6 +606,7 @@ fn print_help() {
     println!("  Alt+Z word wrap, Alt+R enable/disable RTL mode, Alt+A autosave,");
     println!("  Alt+T/I indent tabs/spaces, Alt+F format, Alt+W welcome, Alt+L syntax menu,");
     println!("  Alt+S save as, Alt+N new file, Alt+M new folder, F2 rename, Alt+D delete, Alt+U update");
+    println!("  Recent files and Toggle include ignored files are in the command palette.");
     println!("MOUSE:");
     println!("  Click sidebar: expand dir / open file, F2 or right-click: rename, wheel: scroll one row;");
     println!("  Click editor: move cursor, drag: select, double-click: word, triple-click: line;");
@@ -555,7 +627,6 @@ impl Editor {
         let mut tabs = Vec::new();
         let root;
         let mut focus = Focus::Editor;
-        let mut show_welcome = false;
         let mut hide_initial_untitled = false;
         let mut message = "Welcome to Az".to_string();
         let pending_go_line: Option<usize> = cli_line;
@@ -578,7 +649,6 @@ impl Editor {
             root = abs;
             tabs.push(Tab::empty());
             focus = Focus::Tree;
-            show_welcome = true;
             hide_initial_untitled = true;
             message = "Folder opened. Ctrl+O quick open, Ctrl+P commands, Ctrl+T switches tree/editor".to_string();
         } else {
@@ -597,7 +667,7 @@ impl Editor {
             root = root_candidate.unwrap_or(cwd);
             let name = abs.file_name().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
             let mut tab = Tab::empty();
-            tab.path = Some(abs.clone());
+            tab.set_path(abs.clone());
             tab.name = name;
             if let Some(n) = pending_go_line {
                 // New file only has 1 line; keep cursor at top but remember intent.
@@ -617,6 +687,8 @@ impl Editor {
             tab_index: 0,
             running: true,
             original_stty: String::new(),
+            terminal_active: false,
+            terminal_watchdog: None,
             message,
             clipboard: String::new(),
             last_find: String::new(),
@@ -637,7 +709,6 @@ impl Editor {
             indent_hitbox: None,
             tree_hitbox: None,
             selection_anchor: None,
-            show_welcome,
             hide_initial_untitled,
             alt_tab_hints_until: None,
             autocomplete_visible: false,
@@ -646,7 +717,7 @@ impl Editor {
             autocomplete_line: 0,
             autocomplete_start_col: 0,
             autocomplete_prefix: String::new(),
-            last_recovery_write: HashMap::new(),
+            last_disk_poll: None,
             cached_clock_minute: 0,
             cached_clock_text: String::new(),
             last_tree_click_time: None,
@@ -659,7 +730,8 @@ impl Editor {
             rendered_message_is_error: false,
             status_flash_until: None,
             pending_input: VecDeque::new(),
-            pending_update: None,
+            update_check: None,
+            update_available: None,
             clipboard_verified: false,
             follow_cursor: true,
             tree_h_offset: 0,
@@ -679,11 +751,18 @@ impl Editor {
             use_spaces: false,
             cli_flags,
             last_autosave_write: HashMap::new(),
+            word_stats: None,
+            suppress_exit_recovery: false,
+            include_ignored: false,
+            compact_sidebar_restore: None,
+            recent_files: Vec::new(),
+            find_highlights: Vec::new(),
         }
     }
 
     fn run(&mut self) -> io::Result<()> {
         self.try_restore_session();
+        if let Some(path) = self.tab().path.clone() { self.track_recent(path); }
         self.load_settings();
         // Launch flags beat the settings file and are kept for next time.
         if self.cli_flags.any() {
@@ -703,25 +782,15 @@ impl Editor {
         io::stdout().flush()?;
         self.offer_recovery();
 
-        if self.show_welcome {
-            self.render_welcome_screen()?;
-            self.show_welcome = false;
-            if let Ok(key) = self.read_key_blocking() {
-                self.dismiss_welcome_key(key);
-            }
-        }
-
-        if self.running {
-            if let Some(remote) = self.pending_update.take() {
-                // The notice runs its own menu loop; no extra key is consumed here.
-                self.render_update_notice(&remote)?;
-            }
-        }
-
         let mut needs_render = true;
+        let mut start_update_after_frame = true;
         let mut last_minute = current_minute();
         let mut was_flashing = false;
         while self.running {
+            if self.poll_update_check() { needs_render = true; }
+            if self.maintain_buffers() {
+                needs_render = true;
+            }
             let minute = current_minute();
             let flashing = self.status_flash_until.map(|t| Instant::now() < t).unwrap_or(false);
             let resized = self.terminal_resized();
@@ -730,6 +799,11 @@ impl Editor {
             if needs_render || minute != last_minute || flashing || was_flashing || resized {
                 self.render()?;
                 needs_render = false;
+                if start_update_after_frame {
+                    start_update_after_frame = false;
+                    self.start_update_check(false);
+                    needs_render = self.update_available.is_some();
+                }
                 last_minute = minute;
             }
             was_flashing = flashing;
@@ -751,27 +825,41 @@ impl Editor {
     }
 
     fn enable_raw_mode(&mut self) -> io::Result<()> {
-        if let Ok(out) = stty_output(["-g"]) {
-            self.original_stty = String::from_utf8_lossy(&out).trim().to_string();
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "az needs an interactive terminal"));
         }
-        let _ = stty_status(["-echo", "-icanon", "-isig", "-ixon", "-ixoff", "min", "0", "time", "1"]);
-        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h");
-        io::stdout().flush()
+        #[cfg(unix)]
+        {
+            let out = stty_output(["-g"])?;
+            self.original_stty = String::from_utf8_lossy(&out).trim().to_string();
+            self.terminal_watchdog = Some(terminal_guard::Watchdog::start(&self.original_stty)?);
+        }
+        self.terminal_active = true;
+        #[cfg(unix)]
+        stty_status(["-echo", "-icanon", "-isig", "-ixon", "-ixoff", "min", "0", "time", "1"])?;
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+        out.flush()
     }
 
     fn cleanup(&mut self) -> io::Result<()> {
-        self.autosave_all();
+        if !self.terminal_active { return Ok(()); }
+        if !self.suppress_exit_recovery { self.flush_recovery(); }
         self.save_session();
-        print!("\x1b[?1002l\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l\r\n");
-        io::stdout().flush()?;
-        if !self.original_stty.is_empty() {
-            if stty_status([self.original_stty.as_str()]).is_err() {
-                let _ = stty_status(["sane"]);
-            }
-        } else {
-            let _ = stty_status(["sane"]);
+        self.terminal_active = false;
+        if let Some((mut child, _)) = self.update_check.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        Ok(())
+        let restored = self.original_stty.is_empty() || stty_status([self.original_stty.as_str()]).is_ok();
+        let screen = {
+            let mut out = io::stdout().lock();
+            out.write_all(terminal_guard::LEAVE_SCREEN.as_bytes()).and_then(|()| out.flush())
+        };
+        if let Some(guard) = self.terminal_watchdog.take() {
+            guard.finish(restored && screen.is_ok());
+        }
+        screen
     }
 
     fn read_terminal_size(&mut self) {
@@ -795,6 +883,16 @@ impl Editor {
     }
 
     fn apply_terminal_size(&mut self, rows: usize, cols: usize) {
+        if cols <= 54 {
+            if self.compact_sidebar_restore.is_none() {
+                self.compact_sidebar_restore = Some(self.sidebar_hidden);
+                self.sidebar_hidden = true;
+                self.focus = Focus::Editor;
+            }
+        } else if let Some(hidden) = self.compact_sidebar_restore.take() {
+            self.sidebar_hidden = hidden;
+            if hidden && self.focus == Focus::Tree { self.focus = Focus::Editor; }
+        }
         self.rows = max(10, rows);
         self.cols = max(30, cols);
         self.status_line = self.rows;
@@ -1114,6 +1212,7 @@ impl Editor {
                     "quick-open" => self.quick_open(),
                     "commands" => self.command_palette(),
                     "quit" => self.confirm_quit(),
+                    "tree-drawer" => self.toggle_sidebar(),
                     _ => self.shortcuts_dialog(),
                 }
             }
@@ -1150,7 +1249,7 @@ impl Editor {
         }
         if !self.sidebar_hidden && ev.x <= self.tree_width.max(1) {
             self.handle_mouse_tree(ev.y);
-        } else {
+        } else if !self.handle_home_click(ev.x, ev.y) {
             self.handle_mouse_editor(ev.x, ev.y);
         }
     }
@@ -1159,7 +1258,7 @@ impl Editor {
         match status_click_action(col, self.autosave_hitbox, self.indent_hitbox, self.tree_hitbox) {
             Some(StatusClickAction::ToggleAutosave) => self.toggle_autosave(),
             Some(StatusClickAction::ToggleIndent) => {
-                if self.use_spaces { self.set_indent_tabs(); } else { self.set_indent_spaces(); }
+                if self.indent_with_spaces() { self.set_indent_tabs(); } else { self.set_indent_spaces(); }
             }
             Some(StatusClickAction::ToggleTree) => self.toggle_sidebar(),
             None => {}
@@ -1267,7 +1366,7 @@ impl Editor {
         // Tabs live above the editor, not the sidebar. The last width is the `+` button.
         let prefix_w = self.editor_start_col().saturating_sub(1);
         let visible = self.visible_tab_indexes();
-        let mut widths: Vec<usize> = visible
+        let desired: Vec<usize> = visible
             .iter()
             .enumerate()
             .map(|(pos, tab_index)| {
@@ -1276,6 +1375,16 @@ impl Editor {
                 visual_width(&format!(" {}:{}{modified} ", pos + 1, escape_control(&tab.name)))
             })
             .collect();
+        let budget = self.cols.saturating_sub(prefix_w + 3);
+        let active = visible.iter().position(|idx| *idx == self.tab_index).unwrap_or(0);
+        let mut widths: Vec<usize> = desired.iter().map(|w| (*w).min(8).min(budget)).collect();
+        let mut remaining = budget.saturating_sub(widths.iter().sum());
+        for i in std::iter::once(active).chain((0..widths.len()).filter(|i| *i != active)) {
+            if i >= widths.len() { break; }
+            let extra = remaining.min(desired[i] - widths[i]);
+            widths[i] += extra;
+            remaining -= extra;
+        }
         widths.push(visual_width(" + "));
         (prefix_w, widths)
     }
@@ -1825,7 +1934,7 @@ impl Editor {
                         return;
                     }
                     if key == "\t" {
-                        self.insert_text(self.indent_text());
+                        self.insert_text(&self.indent_text());
                     } else {
                         self.insert_text(key);
                     }
@@ -1837,8 +1946,14 @@ impl Editor {
     }
 
     /// Insert unit for `Tab` and auto-indent levels: `\t` or 4 spaces.
-    fn indent_text(&self) -> &'static str {
-        indent_unit(self.use_spaces)
+    fn indent_with_spaces(&self) -> bool {
+        self.tab().indent_override.or(self.cli_flags.spaces).or(self.tab().project_indent.spaces).unwrap_or(self.use_spaces)
+    }
+
+    fn indent_text(&self) -> String {
+        if self.indent_with_spaces() {
+            " ".repeat(self.tab().project_indent.width.unwrap_or(indent_unit(true).len()))
+        } else { indent_unit(false).into() }
     }
 
     fn render(&mut self) -> io::Result<()> {
@@ -1883,6 +1998,7 @@ impl Editor {
         out.push_str(&self.render_topbar_separator());
         out.push_str(&self.render_tabbar());
         out.push_str(&self.render_content());
+        out.push_str(&self.render_home());
         out.push_str(&self.render_status_separator());
         out.push_str(&self.render_status_line());
 
@@ -1911,11 +2027,16 @@ impl Editor {
     }
 
     fn titlebar_button_regions(&mut self) -> Vec<(&'static str, &'static str, usize, usize)> {
-        let layout = titlebar_layout(self.cols, self.focus_label(), &self.clock_text());
+        let layout = titlebar_layout(self.cols, self.titlebar_mode(), &self.clock_text());
         let mut out = layout.buttons;
+        if self.compact_sidebar_restore.is_some() { out.push(("Tree", "tree-drawer", 6, layout.prefix_width)); }
         let quit_w = visual_width(QUIT_LABEL);
         out.push((QUIT_LABEL, "quit", layout.quit_start, layout.quit_start + quit_w - 1));
         out
+    }
+
+    fn titlebar_mode(&self) -> &'static str {
+        if self.compact_sidebar_restore.is_some() { "Tree" } else { self.focus_label() }
     }
 
     fn render_titlebar(&mut self) -> String {
@@ -1924,7 +2045,7 @@ impl Editor {
         let mode_chip = ansi_style(Some(ACCENT), Some(BG_HIGHLIGHT), true, false, false);
         let button = ansi_style(Some(ACCENT), Some(BG_FLOAT), false, false, false);
         let quit_style = ansi_style(Some(BG_DARK), Some(RED), true, false, false);
-        let mode = self.focus_label();
+        let mode = self.titlebar_mode();
         let layout = titlebar_layout(self.cols, mode, &self.clock_text());
         let mut out = format!("\x1b[1;1H{chip} az {style} {mode_chip} {mode} ");
         let mut used = layout.prefix_width;
@@ -1963,18 +2084,21 @@ impl Editor {
         let mut out = String::new();
         let show_alt = self.alt_tab_hints_until.map(|t| Instant::now() < t).unwrap_or(false);
         let visible = self.visible_tab_indexes();
+        let (_, widths) = self.topbar_tab_widths();
         for (visible_index, tab_index) in visible.iter().enumerate() {
             let tab = &self.tabs[*tab_index];
             let mut number = (visible_index + 1).to_string();
             if show_alt { number = format!("\x1b[4m{number}\x1b[24m"); }
             let modified = if tab.modified { "*" } else { "" };
-            let name = escape_control(&tab.name);
+            let width = widths[visible_index];
+            let name = ellipsize_visual(&escape_control(&tab.name), width.saturating_sub(4 + modified.len()));
+            let label = fit_ansi(&format!(" {number}:{name}{modified} "), width);
             if *tab_index == self.tab_index {
                 out.push_str(&ansi_style(Some(BG_DARK), Some(ACCENT), true, false, false));
-                out.push_str(&format!(" {number}:{name}{modified} \x1b[0m{base_style}"));
+                out.push_str(&format!("{label}\x1b[0m{base_style}"));
             } else {
                 out.push_str(&ansi_style(Some(FG), Some(BG_TAB), false, false, false));
-                out.push_str(&format!(" {number}:{name}{modified} {base_style}"));
+                out.push_str(&format!("{label}{base_style}"));
             }
         }
         out.push_str(&ansi_style(Some(BG_DARK), Some(GREEN), true, false, false));
@@ -1997,12 +2121,46 @@ impl Editor {
             return all;
         }
         let pos = all.iter().position(|i| *i == self.tab_index).unwrap_or(0);
-        let range = window_indexes(all.len(), pos, 9);
+        let room = self.cols.saturating_sub(self.editor_start_col().saturating_sub(1) + 3);
+        let count = (room / 8).clamp(1, 9);
+        let range = window_indexes(all.len(), pos, count);
         all[range].to_vec()
     }
 
     fn is_hidden_initial_tab(&self, index: usize, tab: &Tab) -> bool {
         self.hide_initial_untitled && index == 0 && tab.path.is_none() && !tab.modified
+    }
+
+    fn render_home(&self) -> String {
+        if !self.is_hidden_initial_tab(self.tab_index, self.tab()) { return String::new(); }
+        let col = self.editor_start_col() + 1;
+        let width = self.cols.saturating_sub(col - 1);
+        let mut out = String::new();
+        for row in 4..4 + self.editor_view_rows() {
+            let text = match row {
+                4 => " az workspace",
+                6 => " Open file   Ctrl+O",
+                7 => " Recent files",
+                8 => " Shortcuts   Ctrl+K",
+                _ => "",
+            };
+            let style = ansi_style(Some(if text.is_empty() { FG } else { ACCENT }), Some(BG), row == 4, false, false);
+            out.push_str(&format!("\x1b[{row};{}H{BIDI_LRI}{style}{}{}\x1b[0m{BIDI_PDI}", col - 1, " ", fit_plain(text, width)));
+        }
+        out
+    }
+
+    fn handle_home_click(&mut self, col: usize, row: usize) -> bool {
+        if !self.is_hidden_initial_tab(self.tab_index, self.tab()) || col < self.editor_start_col() || col > self.editor_start_col() + 20 {
+            return false;
+        }
+        match row {
+            6 => self.quick_open(),
+            7 => self.recent_files_prompt(),
+            8 => self.shortcuts_dialog(),
+            _ => return false,
+        }
+        true
     }
 
     fn render_content(&self) -> String {
@@ -2241,7 +2399,8 @@ impl Editor {
         let sel = self.selection_range();
         let row_bg = editor_row_bg(syntax, line_no);
         // Collect cells first so RTL can right-align (pad on the left).
-        let mut cells: Vec<(String, &str, bool)> = Vec::new();
+        let mut cells: Vec<(String, &str, bool, bool)> = Vec::new();
+        let mut find_at = self.find_highlights.partition_point(|(_, end)| end.line < line_no || (end.line == line_no && end.col <= rs));
         let mut byte_i = rs;
         let mut used = 0usize;
         while byte_i < re {
@@ -2251,8 +2410,12 @@ impl Editor {
             let cell_w = visual_width(&rendered);
             if used + cell_w > width { break; }
             let selected = sel.map(|(a, b)| range_overlaps_selection(line_no, byte_i, next_i, a, b)).unwrap_or(false);
+            while self.find_highlights.get(find_at).is_some_and(|(_, end)| end.line == line_no && end.col <= byte_i) {
+                find_at += 1;
+            }
+            let matching = self.find_highlights.get(find_at).is_some_and(|&(a, b)| range_overlaps_selection(line_no, byte_i, next_i, a, b));
             let fg = color_at(&segs, byte_i).unwrap_or(FG);
-            cells.push((rendered, fg, selected));
+            cells.push((rendered, fg, selected, matching));
             used += cell_w;
             byte_i = next_i;
         }
@@ -2260,9 +2423,11 @@ impl Editor {
             out.push_str(&ansi_style(Some(FG), Some(row_bg), false, false, false));
             out.push_str(&" ".repeat(width - used));
         }
-        for (rendered, fg, selected) in &cells {
+        for (rendered, fg, selected, matching) in &cells {
             if *selected {
                 out.push_str(&ansi_style(Some(BG_DARK), Some(ACCENT), false, false, false));
+            } else if *matching {
+                out.push_str(&ansi_style(Some(BG_DARK), Some(YELLOW), false, false, false));
             } else {
                 out.push_str(&ansi_style(Some(fg), Some(row_bg), false, false, false));
             }
@@ -2278,6 +2443,9 @@ impl Editor {
     }
 
     fn render_status_line(&mut self) -> String {
+        if self.words_due() {
+            self.word_stats = Some((self.tab().id.clone(), self.tab().revision, word_count(&self.tab().lines)));
+        }
         let tab = self.tab();
         let path = tab.path.as_ref().map(|p| relative_path(&self.root, p)).unwrap_or_else(|| tab.name.clone());
         let path = escape_control(&path);
@@ -2285,7 +2453,8 @@ impl Editor {
         let tree_label = if self.sidebar_hidden { "tree hidden" } else { "tree shown" };
         let large = if tab.large_file { "  LARGE" } else { "" };
         let line = tab.lines.get(tab.cursor.line).map(String::as_str).unwrap_or("");
-        let stats = format!("Ln {}, Col {}  Lines {}  Words {}{}", tab.cursor.line + 1, visual_at_byte(line, tab.cursor.col) + 1, tab.lines.len(), word_count(&tab.lines), large);
+        let words = self.word_stats.as_ref().filter(|(id, rev, _)| id == &tab.id && *rev == tab.revision).map(|(_, _, n)| *n);
+        let stats = format!("Ln {}, Col {}  Lines {}  Words {}{}", tab.cursor.line + 1, visual_at_byte(line, tab.cursor.col) + 1, tab.lines.len(), words.map_or_else(|| "…".into(), |n| n.to_string()), large);
         // One chip per item, all from the Tokyo Night palette (dark text on
         // bright chips, light text on dark ones). State color follows content.
         let mut chips: Vec<(String, &str, &str, bool)> = vec![
@@ -2293,6 +2462,11 @@ impl Editor {
         ];
         if tab.modified {
             chips.push((" modified ".to_string(), BG_DARK, ORANGE, true));
+        }
+        if tab.conflict {
+            chips.push((" disk changed ".to_string(), BG_DARK, RED, true));
+        } else if tab.read_only {
+            chips.push((" read-only ".to_string(), BG_DARK, ORANGE, true));
         }
         chips.push((format!(" {syntax_label} "), BG_DARK, PURPLE, true));
         chips.push((format!(" {tree_label} "), BG_DARK, CYAN, false));
@@ -2308,7 +2482,8 @@ impl Editor {
             if self.autosave { GREEN } else { FG_DARK },
             self.autosave,
         ));
-        chips.push(((if self.use_spaces { " spaces:4 " } else { " tabs " }).to_string(), BG_DARK, CYAN, false));
+        let indent = if self.indent_with_spaces() { format!(" spaces:{} ", self.indent_text().len()) } else { " tabs ".into() };
+        chips.push((indent, BG_DARK, CYAN, false));
         let base = ansi_style(Some(FG), Some(BG_HIGHLIGHT), false, false, false);
         // Keep a slice of the bar for the message. Drop the tree chip, then the
         // syntax chip, when a narrow terminal would otherwise hide "Saved" / "Copied".
@@ -2407,7 +2582,7 @@ impl Editor {
     fn cursor_screen_position(&self) -> Option<(usize, usize)> {
         // The sidebar selection is the highlight. A hardware caret there blinks
         // on the first cell of the row, so the tree draws none.
-        if self.focus == Focus::Tree {
+        if self.focus == Focus::Tree || self.is_hidden_initial_tab(self.tab_index, self.tab()) {
             return None;
         }
         let tab = self.tab();
@@ -2537,12 +2712,7 @@ impl Editor {
         let _ = self.read_key_blocking();
     }
 
-    fn render_update_notice(&mut self, remote: &str) -> io::Result<()> {
-        self.update_flow(remote);
-        Ok(())
-    }
-
-    /// Update available at startup: a real choice, not a command to retype.
+    /// An explicit update action: a real choice, not a command to retype.
     /// Enter/`1` runs the installer and offers restart; Esc/`2`/click-away
     /// keeps editing. Never routes menu keys through global shortcuts.
     fn update_flow(&mut self, remote: &str) {
@@ -2589,22 +2759,68 @@ impl Editor {
     /// beats the `AZ_NO_UPDATE_CHECK` startup opt-out. Shows the update
     /// dialog when a newer release exists, otherwise a status note.
     fn check_for_update_now(&mut self) {
-        self.message = "Checking for updates...".to_string();
-        let _ = self.render();
-        match fetch_remote_version_now() {
-            Some(remote) if is_newer_version(&remote, env!("CARGO_PKG_VERSION")) => {
-                self.update_flow(&remote);
-            }
-            Some(_) => {
-                self.message = format!("az {} is up to date", env!("CARGO_PKG_VERSION"));
-            }
-            None => {
-                self.message = "Update check failed (offline?)".to_string();
-                self.message_is_error = true;
-            }
+        if let Some(remote) = self.update_available.clone() {
+            self.update_flow(&remote);
+        } else {
+            self.start_update_check(true);
         }
     }
 
+    fn start_update_check(&mut self, explicit: bool) {
+        if !explicit && env::var_os("AZ_NO_UPDATE_CHECK").is_some() { return; }
+        if explicit { self.message = "Checking for updates…".into(); }
+        if let Some((_, want_feedback)) = self.update_check.as_mut() {
+            *want_feedback |= explicit;
+            return;
+        }
+        if !explicit {
+            let age_limit = Duration::from_secs(24 * 60 * 60);
+            let cache = self.state_dir().join("update-cache");
+            if fs::metadata(&cache).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < age_limit) {
+                if let Ok(contents) = fs::read_to_string(cache) {
+                    if let Some(version) = parse_remote_version(&contents) {
+                        self.remember_update(&version);
+                        return;
+                    }
+                }
+            }
+        }
+        match Command::new("curl")
+            .args(["-fsSL", "--max-time", "5", "--max-filesize", "4096", UPDATE_CHECK_URL])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            Ok(child) => self.update_check = Some((child, explicit)),
+            Err(err) if explicit => { self.message = format!("Update check failed: {err}"); self.message_is_error = true; }
+            Err(_) => {}
+        }
+    }
+
+    fn remember_update(&mut self, remote: &str) -> bool {
+        if is_newer_version(remote, env!("CARGO_PKG_VERSION")) {
+            self.update_available = Some(remote.to_string());
+            self.message = format!("az {remote} available — Alt+U to review");
+            true
+        } else { false }
+    }
+
+    fn poll_update_check(&mut self) -> bool {
+        let Some((child, _)) = self.update_check.as_mut() else { return false; };
+        if matches!(child.try_wait(), Ok(None)) { return false; }
+        let (child, explicit) = self.update_check.take().unwrap();
+        let version = child.wait_with_output().ok().filter(|o| o.status.success())
+            .and_then(|o| parse_remote_version(&String::from_utf8_lossy(&o.stdout)));
+        if let Some(remote) = version {
+            let _ = atomic_write_file(&self.state_dir().join("update-cache"), format!("[package]\nversion = \"{remote}\"\n").as_bytes());
+            if self.remember_update(&remote) {
+                if explicit { self.update_flow(&remote); }
+                return true;
+            }
+            if explicit { self.message = format!("az {} is up to date", env!("CARGO_PKG_VERSION")); }
+        } else if explicit {
+            self.message = "Update check failed (offline?)".to_string();
+            self.message_is_error = true;
+        }
+        explicit
+    }
     /// Run the installer outside raw mode so progress and sudo prompts show.
     /// Raw mode is restored before returning; stale typeahead is dropped.
     fn run_updater(&mut self, remote: &str) -> Result<(), String> {
@@ -2748,7 +2964,7 @@ impl Editor {
     fn refresh_tree(&mut self) {
         if !self.needs_tree_refresh && !self.tree_rows.is_empty() { return; }
         self.tree_rows.clear();
-        self.add_tree_rows(self.root.clone(), 0);
+        self.add_tree_rows(self.root.clone(), 0, &workspace::Ignore::parent_rules(&self.root, &self.root));
         if self.tree_rows.is_empty() {
             let name = self.root.file_name().and_then(OsStr::to_str).unwrap_or("/").to_string();
             self.tree_rows.push(TreeRow { path: self.root.clone(), is_dir: true, depth: 0, name });
@@ -2757,7 +2973,7 @@ impl Editor {
         self.needs_tree_refresh = false;
     }
 
-    fn add_tree_rows(&mut self, dir: PathBuf, depth: usize) {
+    fn add_tree_rows(&mut self, dir: PathBuf, depth: usize, parents: &workspace::Ignore) {
         let name = if depth == 0 {
             dir.file_name().and_then(OsStr::to_str).unwrap_or_else(|| dir.to_str().unwrap_or("/")).to_string()
         } else {
@@ -2766,34 +2982,19 @@ impl Editor {
         self.tree_rows.push(TreeRow { path: dir.clone(), is_dir: true, depth, name });
         if !self.expanded.contains(&dir) { return; }
         let Ok(read) = fs::read_dir(&dir) else { return; };
+        let rules = parents.enter(&dir);
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         for entry in read.flatten() {
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "." || name == ".."
-                || matches!(
-                    name.as_str(),
-                    ".git"
-                        | "node_modules"
-                        | "vendor"
-                        | ".idea"
-                        | ".vscode"
-                        | "target"
-                        | "dist"
-                        | "build"
-                        | "__pycache__"
-                        | ".next"
-                        | ".nuxt"
-                )
-            {
-                continue;
-            }
-            if path.is_dir() { dirs.push(path); } else if path.is_file() { files.push(path); }
+            let Ok(kind) = entry.file_type() else { continue; };
+            if rules.hides(&path, kind.is_dir(), self.include_ignored) { continue; }
+            if kind.is_dir() { dirs.push(path); }
+            else if kind.is_file() || (kind.is_symlink() && path.is_file()) { files.push(path); }
         }
         dirs.sort_by_key(|p| p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default());
         files.sort_by_key(|p| p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default());
-        for p in dirs { self.add_tree_rows(p, depth + 1); }
+        for p in dirs { self.add_tree_rows(p, depth + 1, &rules); }
         for p in files {
             let name = p.file_name().and_then(OsStr::to_str).unwrap_or("?").to_string();
             self.tree_rows.push(TreeRow { path: p, is_dir: false, depth: depth + 1, name });
@@ -2907,10 +3108,14 @@ impl Editor {
 
     fn open_file(&mut self, path: PathBuf, announce: bool) {
         let path = absolute_path(&path, Some(&self.root));
-        if let Some(idx) = self.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
+        let canonical = fs::canonicalize(&path).ok();
+        if let Some(idx) = self.tabs.iter().position(|t| t.path.as_ref() == Some(&path)
+            || t.disk.as_ref().zip(canonical.as_ref()).is_some_and(|(version, target)| version.target() == target)) {
             self.tab_index = idx;
             self.focus = Focus::Editor;
+            if self.compact_sidebar_restore.is_some() { self.sidebar_hidden = true; }
             self.clear_selection();
+            self.track_recent(path.clone());
             if announce { self.message = format!("Opened {}", relative_path(&self.root, &path)); }
             return;
         }
@@ -2925,8 +3130,10 @@ impl Editor {
                     self.tab_index = self.tabs.len() - 1;
                 }
                 self.focus = Focus::Editor;
+                if self.compact_sidebar_restore.is_some() { self.sidebar_hidden = true; }
                 self.clear_selection();
                 self.reveal_path_in_tree(&path);
+                self.track_recent(path.clone());
                 if announce { self.message = format!("Opened {}", relative_path(&self.root, &path)); }
             }
             Err(_) => self.message = "Could not open file".to_string(),
@@ -2943,32 +3150,35 @@ impl Editor {
     }
 
     fn close_current_tab(&mut self) {
-        if self.tab().modified {
-            let ans = self.prompt("Unsaved changes. Close? y/N: ", "");
-            if ans.to_ascii_lowercase() != "y" {
-                self.message = "Close cancelled".to_string();
-                return;
-            }
+        if !self.resolve_unsaved(" Close tab ") {
+            self.message = "Close cancelled — unsaved changes kept".to_string();
+            return;
         }
         let tab = self.tabs.remove(self.tab_index);
         self.delete_recovery_for_tab(&tab);
-        if self.tabs.is_empty() { self.tabs.push(Tab::empty()); }
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::empty());
+            self.hide_initial_untitled = true;
+        }
         self.tab_index = min(self.tab_index, self.tabs.len().saturating_sub(1));
         self.clear_selection();
         self.message = "Tab closed".to_string();
     }
 
     fn save_current_tab(&mut self) {
+        if !self.can_edit() { return; }
         if self.tab().path.is_none() {
             self.save_current_tab_as();
             return;
         }
         let path = self.tab().path.clone().unwrap();
-        let text = self.tab().text();
-        self.write_tab_file(&path, &text, false);
+        if matches!(self.write_tab_file(&path, false, None), Ok(SaveCheck::Conflict)) {
+            self.disk_conflict_dialog();
+        }
     }
 
     fn save_current_tab_as(&mut self) {
+        if !self.can_edit() { return; }
         let untitled = self.tab().path.is_none();
         let default = self.tab().path.as_ref().map(|p| relative_path(&self.root, p)).unwrap_or_default();
         let label = if untitled { "Filename: " } else { "Save as: " };
@@ -2978,46 +3188,104 @@ impl Editor {
             return;
         }
         let path = absolute_path(Path::new(name.trim()), Some(&self.root));
-        let text = self.tab().text();
-        // Write first; only switch tab path on success so a failed save
-        // never orphans the original path.
-        self.write_tab_file(&path, &text, true);
-    }
-
-    fn write_tab_file(&mut self, path: &Path, text: &str, save_as: bool) {
-        match atomic_write_file(path, text.as_bytes()) {
-            Ok(()) => {
-                self.finish_save(path, save_as);
-                self.message = format!("Saved {}", relative_path(&self.root, path));
-            }
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && !current_user_is_root() => {
-                self.save_using_root_password(path, text, save_as);
-            }
-            Err(_) => {
-                self.message = if save_as { "Save as failed".to_string() } else { "Save failed".to_string() };
-            }
+        if self.tab().path.as_ref() == Some(&path) {
+            self.save_current_tab();
+            return;
+        }
+        let expected = match disk::read(&path) {
+            Ok((version, _)) => version,
+            Err(err) => { self.save_error(err); return; }
+        };
+        if self.tabs.iter().enumerate().any(|(i, t)| i != self.tab_index
+            && (t.path.as_ref() == Some(&path) || t.disk.as_ref().zip(expected.as_ref()).is_some_and(|(a, b)| a.target() == b.target()))) {
+            self.save_error("destination is already open");
+            return;
+        }
+        if expected.is_some() && self.centered_menu(" Destination exists ", &["Cancel".into(), "Overwrite destination".into()]) != Some(1) {
+            self.message = "Save as cancelled".into();
+            return;
+        }
+        if matches!(self.write_tab_file(&path, true, Some(expected.as_ref())), Ok(SaveCheck::Conflict)) {
+            self.save_error("destination changed; try Save as again");
         }
     }
 
-    fn finish_save(&mut self, path: &Path, save_as: bool) {
-        let old_path = if save_as { self.tab().path.clone() } else { None };
+    fn save_error(&mut self, error: impl std::fmt::Display) {
+        self.message = format!("Save failed: {error}");
+        self.message_is_error = true;
+    }
+
+    // A supplied baseline is used only for an explicitly confirmed overwrite or
+    // Save As. The normal baseline is the exact disk content last opened/saved.
+    fn checked_save(&mut self, path: &Path, save_as: bool, expected: Option<Option<&disk::Version>>, allow_sudo: bool) -> io::Result<SaveCheck> {
+        if self.tab().read_only {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported encoding; read-only"));
+        }
+        let (actual, _) = disk::read(path)?;
+        if (expected.is_none() && self.tab().disk_unknown) || !disk::same(expected.unwrap_or(self.tab().disk.as_ref()), actual.as_ref()) {
+            if !save_as { self.tab_mut().conflict = true; }
+            return Ok(SaveCheck::Conflict);
+        }
+        if !save_as && !self.tab().modified && actual.is_some() && expected.is_none() {
+            return Ok(SaveCheck::Unchanged);
+        }
+        let target = actual.as_ref().map(disk::Version::target).unwrap_or(path);
+        let text = self.tab().text();
+        match atomic_write_validated(target, text.as_bytes(), || disk::validate(path, actual.as_ref())) {
+            Ok(()) => {}
+            Err(err) if allow_sudo && err.kind() == io::ErrorKind::PermissionDenied && !current_user_is_root() => {
+                if !self.save_using_root_password(path, target, &text, actual.as_ref())? {
+                    return Ok(SaveCheck::Unchanged);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if !save_as { self.tab_mut().conflict = true; }
+                return Ok(SaveCheck::Conflict);
+            }
+            Err(err) => return Err(err),
+        }
+        let (version, _) = disk::read(path)?;
+        if version.as_ref().map(|v| v.hash.as_str()) != Some(simple_hash(text.as_bytes()).as_str()) {
+            if !save_as { self.tab_mut().conflict = true; }
+            return Ok(SaveCheck::Conflict);
+        }
+        self.finish_save(path, save_as, version);
+        Ok(SaveCheck::Written)
+    }
+
+    fn write_tab_file(&mut self, path: &Path, save_as: bool, expected: Option<Option<&disk::Version>>) -> io::Result<SaveCheck> {
+        let result = self.checked_save(path, save_as, expected, true);
+        match &result {
+            Ok(SaveCheck::Written) => {
+                self.message = format!("Saved {}", relative_path(&self.root, path));
+            }
+            Ok(SaveCheck::Unchanged) if !self.tab().modified => self.message = "No changes to save".into(),
+            Ok(SaveCheck::Unchanged) => {},
+            Ok(SaveCheck::Conflict) => self.save_error("file changed on disk"),
+            Err(err) => self.save_error(err),
+        }
+        result
+    }
+
+    fn finish_save(&mut self, path: &Path, save_as: bool, version: Option<disk::Version>) {
         let rev = self.tab().revision;
         {
             let tab = self.tab_mut();
             if save_as {
-                tab.path = Some(path.to_path_buf());
+                tab.set_path(path.to_path_buf());
                 tab.name = path.file_name().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
             }
             tab.saved_revision = rev;
             tab.saved_hash = buffer_hash(&tab.lines);
             tab.modified = false;
+            tab.disk = version;
+            tab.disk_unknown = false;
+            tab.conflict = false;
+            tab.last_edit = None;
+            tab.last_recovery = None;
+            tab.recovery_revision = None;
         }
         self.delete_recovery_for_tab(self.tab());
-        if let Some(old) = old_path {
-            if old.as_path() != path {
-                self.delete_recovery_file(&old);
-            }
-        }
         if save_as {
             self.reveal_path_in_tree(path);
         }
@@ -3026,47 +3294,164 @@ impl Editor {
 
     /// Permission denied: blink the status line red, ask for the root
     /// password, and write the buffer with `sudo` once it is accepted.
-    fn save_using_root_password(&mut self, path: &Path, text: &str, save_as: bool) {
+    fn save_using_root_password(&mut self, path: &Path, target: &Path, text: &str, expected: Option<&disk::Version>) -> io::Result<bool> {
         self.message = "Permission denied".to_string();
         self.message_is_error = true;
         let mut password = self.prompt_secret("Permission denied. Root password: ");
         if password.is_empty() {
             self.message = "Save cancelled".to_string();
             self.message_is_error = true;
-            return;
+            return Ok(false);
         }
-        let result = write_file_with_sudo(path, text.as_bytes(), &password);
+        if !disk::same(expected, disk::read(path)?.0.as_ref()) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "destination changed while waiting for sudo"));
+        }
+        let result = write_file_with_sudo(target, text.as_bytes(), &password);
         password.clear();
-        match result {
-            Ok(()) => {
-                self.finish_save(path, save_as);
-                self.message = format!("Saved {} as root", relative_path(&self.root, path));
-            }
-            Err(err) => {
-                self.message = format!("Save failed: {err}");
-                self.message_is_error = true;
-            }
-        }
+        result.map(|()| true).map_err(io::Error::other)
     }
 
     fn confirm_quit(&mut self) {
-        if self.tabs.iter().any(|t| t.modified) {
-            let ans = self.prompt("Unsaved changes. Quit? y/N: ", "");
-            if ans.to_ascii_lowercase() != "y" {
+        let old = self.tab_index;
+        for i in 0..self.tabs.len() {
+            if !self.tabs[i].modified { continue; }
+            self.tab_index = i;
+            self.clear_selection();
+            if !self.resolve_unsaved(" Quit ") {
+                self.tab_index = old;
                 self.message = "Quit cancelled".to_string();
                 return;
             }
         }
+        self.tab_index = old;
+        for tab in &self.tabs {
+            if tab.modified { self.delete_recovery_for_tab(tab); }
+        }
+        self.suppress_exit_recovery = true;
         self.running = false;
+    }
+
+    fn resolve_unsaved(&mut self, action: &str) -> bool {
+        if !self.tab().modified { return true; }
+        let title = format!("{}— {} has unsaved changes ", action, escape_control(&self.tab().name));
+        match self.centered_menu(&title, &["Save".into(), "Discard".into(), "Cancel".into()]) {
+            Some(0) => { self.save_current_tab(); !self.tab().modified }
+            Some(1) => true,
+            _ => false,
+        }
+    }
+
+    fn can_edit(&mut self) -> bool {
+        if !self.tab().read_only { return true; }
+        self.save_error("unsupported encoding or binary data; read-only");
+        false
+    }
+
+    fn poll_disk(&mut self) -> bool {
+        let Some(path) = self.tab().path.clone() else { return false; };
+        if self.tab().disk_unknown { return false; }
+        let expected = self.tab().disk.as_ref();
+        if let Ok(actual) = disk::stamp(&path) {
+            if actual.as_ref() == expected.map(|v| &v.stamp) {
+                let had_conflict = self.tab().conflict;
+                self.tab_mut().conflict = false;
+                return had_conflict;
+            }
+        }
+        match disk::read(&path) {
+            Ok((actual, _)) if disk::same(expected, actual.as_ref()) => {
+                let had_conflict = self.tab().conflict;
+                self.tab_mut().disk = actual;
+                self.tab_mut().conflict = false;
+                had_conflict
+            }
+            Ok((Some(actual), bytes)) if !self.tab().modified => {
+                self.reload_current_from_disk(Some(actual), &bytes);
+                self.message = "Reloaded: file changed on disk".into();
+                true
+            }
+            _ if !self.tab().conflict => {
+                self.tab_mut().conflict = true;
+                self.message = "Disk changed — Ctrl+S to review".into();
+                self.message_is_error = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn reload_current_from_disk(&mut self, version: Option<disk::Version>, bytes: &[u8]) {
+        self.delete_recovery_for_tab(self.tab());
+        self.tab_mut().load_bytes(version, bytes);
+        self.clear_selection();
+        self.close_autocomplete();
+        self.line_width_cache = None;
+        self.word_stats = None;
+    }
+
+    fn disk_conflict_dialog(&mut self) {
+        let Some(path) = self.tab().path.clone() else { return; };
+        let (version, bytes) = match disk::read(&path) {
+            Ok(actual) => actual,
+            Err(err) => {
+                self.save_error(err);
+                if self.centered_menu(" Cannot read disk version ", &["Cancel".into(), "Save a copy".into()]) == Some(1) {
+                    self.save_current_tab_as();
+                }
+                return;
+            }
+        };
+        let mut actions = vec!["Keep editing".into(), "Compare with disk".into(), "Save a copy".into()];
+        if version.is_some() { actions.push("Reload and discard edits".into()); }
+        actions.push("Overwrite disk version".into());
+        loop {
+            match self.centered_menu(" File changed on disk — autosave paused ", &actions) {
+                Some(1) => self.compare_with_disk(&bytes),
+                Some(2) => { self.save_current_tab_as(); return; }
+                Some(3) if version.is_some() => {
+                    match disk::read(&path) {
+                        Ok((fresh @ Some(_), bytes)) => {
+                            self.reload_current_from_disk(fresh, &bytes);
+                            self.message = "Reloaded from disk".into();
+                        }
+                        _ => self.save_error("disk version no longer available"),
+                    }
+                    return;
+                }
+                Some(i) if i + 1 == actions.len() => {
+                    let confirm = self.centered_menu(" Replace the disk version? ", &["Cancel".into(), "Overwrite".into()]);
+                    if confirm == Some(1) { let _ = self.write_tab_file(&path, false, Some(version.as_ref())); }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn compare_with_disk(&mut self, bytes: &[u8]) {
+        let disk_text = String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n");
+        let mut entries = Vec::new();
+        let total = self.tab().lines.len().max(disk_text.split('\n').count());
+        let mut theirs = disk_text.split('\n');
+        for i in 0..total {
+            let mine = self.tab().lines.get(i).map(String::as_str);
+            let disk = theirs.next();
+            if mine == disk { continue; }
+            entries.push(format!("{} disk: {}", i + 1, escape_control(disk.unwrap_or("∅"))));
+            entries.push(format!("{} yours: {}", i + 1, escape_control(mine.unwrap_or("∅"))));
+            if entries.len() >= 200 { entries.push("More lines differ (preview limit)".into()); break; }
+        }
+        if entries.is_empty() { entries.push("No visible text differences".into()); }
+        let _ = self.centered_menu(" Compare — disk / yours ", &entries);
     }
 
     fn mark_edited(&mut self) {
         let tab = self.tab_mut();
         tab.revision += 1;
         tab.modified = buffer_hash(&tab.lines) != tab.saved_hash;
+        tab.last_edit = Some(Instant::now());
         self.line_width_cache = None;
         self.write_recovery_for_current_tab();
-        self.maybe_autosave();
     }
 
     fn push_history(&mut self, entry: HistoryEntry) {
@@ -3078,6 +3463,7 @@ impl Editor {
     }
 
     fn insert_text(&mut self, text: &str) {
+        if !self.can_edit() { return; }
         self.follow_cursor = true;
         let before = self.tab().cursor;
         let mut ops = Vec::new();
@@ -3100,11 +3486,12 @@ impl Editor {
         let line = self.tab().lines[cursor.line].clone();
         let before = &line[..cursor.col];
         let after = &line[cursor.col..];
-        let indent = indent_for_newline(before, after, indent_unit(self.use_spaces));
+        let indent = indent_for_newline(before, after, &self.indent_text());
         self.insert_text(&format!("\n{indent}"));
     }
 
     fn insert_auto_closed_pair(&mut self, open: &str) -> bool {
+        if !self.can_edit() { return true; }
         let close = match open { "(" => ")", "{" => "}", "[" => "]", _ => return false };
         if self.selection_range().is_some() {
             return self.wrap_selection(open, close);
@@ -3123,6 +3510,7 @@ impl Editor {
 
     /// Put `open`/`close` around the selection instead of deleting it.
     fn wrap_selection(&mut self, open: &str, close: &str) -> bool {
+        if !self.can_edit() { return true; }
         let Some((a, b)) = self.selection_range() else { return false; };
         self.follow_cursor = true;
         let before = self.tab().cursor;
@@ -3149,6 +3537,7 @@ impl Editor {
     }
 
     fn auto_close_html_tag(&mut self) {
+        if self.tab().read_only { return; }
         let syntax = self.tab().syntax();
         if !matches!(syntax, SyntaxMode::Php | SyntaxMode::Blade | SyntaxMode::Html | SyntaxMode::Xml) {
             return;
@@ -3169,6 +3558,7 @@ impl Editor {
     }
 
     fn backspace(&mut self) {
+        if !self.can_edit() { return; }
         if let Some((a, b)) = self.selection_range() {
             let before = self.tab().cursor;
             let deleted = self.apply_delete_range(a, b);
@@ -3192,6 +3582,7 @@ impl Editor {
     }
 
     fn delete_forward(&mut self) {
+        if !self.can_edit() { return; }
         if let Some((a, b)) = self.selection_range() {
             let before = self.tab().cursor;
             let deleted = self.apply_delete_range(a, b);
@@ -3214,6 +3605,7 @@ impl Editor {
     }
 
     fn delete_current_line(&mut self) {
+        if !self.can_edit() { return; }
         let before = self.tab().cursor;
         let line = before.line;
         let start = Pos { line, col: 0 };
@@ -3352,6 +3744,7 @@ impl Editor {
     }
 
     fn cut_selection_or_line(&mut self) {
+        if !self.can_edit() { return; }
         let before = self.tab().cursor;
         let verified: bool;
         if let Some((a, b)) = self.selection_range() {
@@ -3595,8 +3988,7 @@ impl Editor {
     }
 
     fn search_replace_dialog(&mut self, initial: PathBuf, focus: usize) {
-        let mut path = relative_path(&self.root, &initial);
-        if path == "." { path.clear(); }
+        let mut path = if initial == self.root { ".".into() } else { relative_path(&self.root, &initial) };
         let mut find = self.last_find.clone();
         let mut replace = String::new();
         let mut field = focus.min(2);
@@ -3802,7 +4194,11 @@ impl Editor {
         out.push_str(&format!(
             "\x1b[{};{col}H{border}║\x1b[0m{BIDI_LRI}{title_style}{}\x1b[0m{BIDI_PDI}{border}║\x1b[0m",
             row + 1,
-            fit_plain(" Search & Replace ", inner)
+            fit_plain(match self.replace_target(path) {
+                ReplaceTarget::Buffer => " Replace in Buffer ",
+                ReplaceTarget::File(_) => " Replace in File ",
+                ReplaceTarget::Dir(_) => " Replace in Folder ",
+            }, inner)
         ));
         out.push_str(&format!("\x1b[{};{col}H{border}╠{}╣\x1b[0m", row + 2, "═".repeat(inner)));
         for i in 0..3 {
@@ -3827,7 +4223,7 @@ impl Editor {
             field0 + 3,
             fit_plain(&count, inner)
         ));
-        let replace_label = " Replace all ";
+        let replace_label = if matches!(self.replace_target(path), ReplaceTarget::Buffer) { " Replace all " } else { " Preview " };
         let cancel_label = " Cancel ";
         let replace_style = if field == 3 { &active } else { &idle };
         let cancel_style = if field == 4 { &active } else { &idle };
@@ -4170,184 +4566,129 @@ impl Editor {
         self.find_dialog();
     }
 
-    /// Find in the current buffer. Enter and Next jump to the next match.
+    /// A two-row find bar keeps the whole document visible above it.
     fn find_dialog(&mut self) {
-        let mut query = self.last_find.clone();
+        let (mut query, ignore_case) = parse_search_query(&self.last_find);
+        let mut case_sensitive = !ignore_case;
         let mut cursor = query.chars().count();
         let mut field = 0usize;
-        let mut searched = false;
-        let mut base_dirty = true;
-        let mut dialog_dirty = true;
-        let mut geom = ReplaceGeom {
-            col: 1,
-            row: 1,
-            width: 1,
-            height: 1,
-            replace_btn: (1, 1, 1),
-            cancel_btn: (1, 1, 1),
-            field_rows: [usize::MAX, usize::MAX, usize::MAX],
-        };
+        let origin = self.tab().cursor;
+        let original_selection = self.selection_anchor;
+        let mut scan = true;
+        let mut paint = true;
+        let mut active = None;
+        let mut capped = false;
+        self.close_autocomplete();
         loop {
-            if self.terminal_resized() || current_minute() != self.cached_clock_minute {
-                base_dirty = true;
-                dialog_dirty = true;
+            paint |= self.terminal_resized();
+            if scan {
+                let (matches, more) = find_ranges(&self.tab().lines, &query, !case_sensitive);
+                capped = more;
+                self.find_highlights = matches;
+                active = if self.find_highlights.is_empty() { None } else {
+                    let at = self.find_highlights.partition_point(|(a, _)| (a.line, a.col) < (origin.line, origin.col));
+                    Some(at % self.find_highlights.len())
+                };
+                if active.is_none() {
+                    self.tab_mut().cursor = origin;
+                    self.selection_anchor = original_selection;
+                }
+                scan = false;
+                paint = true;
             }
-            if dialog_dirty {
-                let (dialog, g) = self.find_dialog_text(&query, cursor, field);
-                geom = g;
-                let _ = self.present_overlay(&dialog, base_dirty);
-                base_dirty = false;
-                dialog_dirty = false;
+            let (bar, buttons) = self.find_bar_text(&query, cursor, field, case_sensitive, active, capped);
+            if paint {
+                if let Some((start, end)) = active.map(|i| self.find_highlights[i]) {
+                    self.focus = Focus::Editor;
+                    self.follow_cursor = true;
+                    self.tab_mut().cursor = start;
+                    self.selection_anchor = Some(end);
+                }
+                let _ = self.present_overlay(&bar, true);
+                paint = false;
             }
             let key = match self.read_key() {
                 Ok(Some(k)) => k,
                 Ok(None) => continue,
-                Err(_) => return,
+                Err(_) => break,
             };
-            dialog_dirty = true;
+            paint = true;
+            let mut action = None;
             if key.starts_with("\x1b[<") || key.starts_with("\x1b[M") {
-                let mut closed = false;
-                let mut do_next = false;
-                for ev in parse_mouse_events(&key) {
-                    if ev.is_release || ev.button & 32 != 0 || ev.is_scroll() || ev.button & 3 != 0 {
-                        continue;
-                    }
-                    if !geom.contains(ev.x, ev.y) || geom.hits(ev.x, ev.y, geom.cancel_btn) {
-                        closed = true;
-                        break;
-                    }
-                    if geom.hits(ev.x, ev.y, geom.replace_btn) {
-                        do_next = true;
-                        break;
-                    }
-                    if geom.field_at(ev.y) == Some(0) {
-                        field = 0;
+                if let Some(ev) = parse_mouse_events(&key).into_iter().find(|e| !e.is_release && e.button & 32 == 0 && !e.is_scroll() && e.button & 3 == 0) {
+                    if ev.y < self.rows - 1 { break; }
+                    if ev.y == self.rows - 1 { field = 0; }
+                    else if let Some(i) = buttons.iter().position(|(x, end)| (*x..=*end).contains(&ev.x)) {
+                        field = i + 1;
+                        action = Some(field);
                     }
                 }
-                if closed {
-                    self.close_find(searched);
-                    return;
-                }
-                if do_next {
-                    self.last_find = query.clone();
-                    self.find_next(&query);
-                    searched = true;
-                    base_dirty = true;
-                }
-                continue;
-            }
-            match key.as_str() {
-                "\x1b" => {
-                    self.close_find(searched);
-                    return;
-                }
-                "\t" => field = (field + 1) % 3,
-                "\x1b[Z" => field = (field + 2) % 3,
-                "\x0c" => {
-                    self.last_find = query.clone();
-                    self.find_next(&query);
-                    searched = true;
-                    base_dirty = true;
-                }
-                "\r" | "\n" => {
-                    if field == 2 {
-                        self.close_find(searched);
-                        return;
+            } else {
+                match key.as_str() {
+                    "\x1b" => break,
+                    "\t" => field = (field + 1) % 4,
+                    "\x1b[Z" => field = (field + 3) % 4,
+                    "\x1b[A" => {
+                        if let Some(i) = active { active = Some((i + self.find_highlights.len() - 1) % self.find_highlights.len()); }
                     }
-                    self.last_find = query.clone();
-                    self.find_next(&query);
-                    searched = true;
-                    base_dirty = true;
-                }
-                _ => {
-                    if field == 0 && apply_line_edit(&mut query, &mut cursor, &key) {
-                        self.last_find = query.clone();
+                    "\x0c" | "\x1b[B" => action = Some(2),
+                    "\r" | "\n" => action = Some(if field == 0 { 2 } else { field }),
+                    " " if field != 0 => action = Some(field),
+                    _ if field == 0 && apply_line_edit(&mut query, &mut cursor, &key) => {
+                        if let Some(rest) = query.strip_prefix('%') {
+                            query = rest.to_string();
+                            cursor = cursor.saturating_sub(1);
+                            case_sensitive = true;
+                        }
+                        scan = true;
                     }
+                    _ => {}
                 }
             }
+            match action {
+                Some(1) => { case_sensitive = !case_sensitive; scan = true; }
+                Some(2) => {
+                    if let Some(i) = active { active = Some((i + 1) % self.find_highlights.len()); }
+                }
+                Some(3) => break,
+                _ => {}
+            }
         }
+        self.last_find = if case_sensitive { format!("%{query}") } else { query };
+        self.find_highlights.clear();
     }
 
-    fn close_find(&mut self, searched: bool) {
-        if !searched {
-            self.message = "Find closed".to_string();
-        }
-    }
-
-    fn find_dialog_text(&self, query: &str, cursor: usize, field: usize) -> (String, ReplaceGeom) {
-        let frame = picker_frame(self.cols, self.rows);
-        let width = frame.width.max(28).min(self.cols.saturating_sub(2).max(20));
-        let height = 7usize;
-        let (col, row) = centered_box(self.cols, self.rows, width, height);
-        let inner = width.saturating_sub(2);
-        let border = dialog_border();
-        let title_style = dialog_title();
-        let muted = dialog_muted();
-        let active = dialog_selected();
+    fn find_bar_text(&self, query: &str, cursor: usize, field: usize, case_sensitive: bool, active: Option<usize>, capped: bool) -> (String, [(usize, usize); 3]) {
         let idle = dialog_input();
-        let field_row = row + 3;
-        let (needle, ignore_case) = parse_search_query(query);
-        let (count, capped) = if needle.is_empty() {
-            (0usize, false)
-        } else {
-            let n = count_in_lines(&self.tab().lines, &needle, ignore_case).min(REPLACE_MATCH_LIMIT);
-            (n, n >= REPLACE_MATCH_LIMIT)
-        };
-        let count_label = if capped {
-            format!(" {count}+ matches")
-        } else {
-            format!(" {count} match{}", if count == 1 { "" } else { "es" })
-        };
-        let mut out = String::new();
-        out.push_str("\x1b[?25l");
-        out.push_str(&format!("\x1b[{row};{col}H{border}╔{}╗\x1b[0m", "═".repeat(inner)));
-        out.push_str(&format!(
-            "\x1b[{};{col}H{border}║\x1b[0m{BIDI_LRI}{title_style}{}\x1b[0m{BIDI_PDI}{border}║\x1b[0m",
-            row + 1,
-            fit_plain(" Find ", inner)
-        ));
-        out.push_str(&format!("\x1b[{};{col}H{border}╠{}╣\x1b[0m", row + 2, "═".repeat(inner)));
-        let style = if field == 0 { &active } else { &idle };
-        let room = inner.saturating_sub(10);
-        let (shown, _) = field_window(query, cursor, room);
-        let text = format!(" {:<7} {}", "Find", shown);
-        out.push_str(&format!(
-            "\x1b[{field_row};{col}H{border}║\x1b[0m{BIDI_LRI}{style}{}\x1b[0m{BIDI_PDI}{border}║\x1b[0m",
-            fit_plain(&text, inner)
-        ));
-        out.push_str(&format!(
-            "\x1b[{};{col}H{border}║\x1b[0m{BIDI_LRI}{muted}{}\x1b[0m{BIDI_PDI}{border}║\x1b[0m",
-            field_row + 1,
-            fit_plain(&count_label, inner)
-        ));
-        let next_label = " Next ";
-        let close_label = " Close ";
-        let next_style = if field == 1 { &active } else { &idle };
-        let close_style = if field == 2 { &active } else { &idle };
-        let gap = "  ";
-        let buttons_w = visual_width(next_label) + visual_width(gap) + visual_width(close_label);
-        let pad = " ".repeat(inner.saturating_sub(buttons_w));
-        let button_row = format!("{next_style}{next_label}\x1b[0m{muted}{gap}\x1b[0m{close_style}{close_label}\x1b[0m{muted}{pad}\x1b[0m");
-        let button_y = field_row + 2;
-        out.push_str(&format!("\x1b[{button_y};{col}H{border}║\x1b[0m{BIDI_LRI}{button_row}{BIDI_PDI}{border}║\x1b[0m"));
-        out.push_str(&format!("\x1b[{};{col}H{border}╚{}╝\x1b[0m", row + height - 1, "═".repeat(inner)));
-        if field == 0 {
-            let (_, caret) = field_window(query, cursor, room);
-            let cursor_col = col + 10 + caret;
-            out.push_str(&format!("\x1b[{};{}H\x1b[?25h", field_row, min(self.cols, cursor_col.max(1))));
+        let focus = dialog_selected();
+        let label = " Find ";
+        let room = self.cols.saturating_sub(label.len() + 1);
+        let (shown, caret) = field_window(query, cursor, room);
+        let style = if field == 0 { &focus } else { &idle };
+        let row = self.rows - 1;
+        let mut out = format!("\x1b[?25l\x1b[{row};1H{BIDI_LRI}{style}{}\x1b[0m{BIDI_PDI}", fit_plain(&format!("{label}{shown}"), self.cols));
+        let case = if self.cols >= 56 {
+            if case_sensitive { " [x] Case sensitive " } else { " [ ] Case sensitive " }
+        } else if case_sensitive { " Aa:on " } else { " Aa:off " };
+        let labels = [case, " Next ", if self.cols >= 40 { " Close " } else { " × " }];
+        let button_w: usize = labels.iter().map(|l| visual_width(l)).sum();
+        let count = active.map_or_else(|| " No matches".to_string(), |i| {
+            format!(" {} of {}{}", i + 1, self.find_highlights.len(), if capped { "+" } else { "" })
+        });
+        let available = self.cols.saturating_sub(button_w);
+        out.push_str(&format!("\x1b[{};1H{BIDI_LRI}{idle}{}", self.rows, fit_plain(&count, available)));
+        let mut x = available + 1;
+        let mut buttons = [(0, 0); 3];
+        for (i, label) in labels.into_iter().enumerate() {
+            let width = visual_width(label);
+            let style = if field == i + 1 { &focus } else { &idle };
+            out.push_str(&format!("{style}{label}"));
+            buttons[i] = (x, x + width - 1);
+            x += width;
         }
-        let next_x = col + 1;
-        let close_x = next_x + next_label.len() + 2;
-        let geom = ReplaceGeom {
-            col,
-            row,
-            width,
-            height,
-            replace_btn: (next_x, button_y, next_label.len()),
-            cancel_btn: (close_x, button_y, close_label.len()),
-            field_rows: [field_row, usize::MAX, usize::MAX],
-        };
-        (out, geom)
+        out.push_str(&format!("\x1b[0m{BIDI_PDI}"));
+        if field == 0 { out.push_str(&format!("\x1b[{row};{}H\x1b[?25h", label.len() + caret + 1)); }
+        (out, buttons)
     }
 
     fn find_next(&mut self, query: &str) -> bool {
@@ -4423,11 +4764,11 @@ impl Editor {
     }
 
     fn replace_prompt(&mut self) {
-        let path = self.tab().path.clone().unwrap_or_else(|| self.root.clone());
-        self.search_replace_dialog(path, 2);
+        self.search_replace_dialog(PathBuf::new(), 2);
     }
 
     fn replace_all(&mut self, query: &str, replacement: &str) {
+        if !self.can_edit() { return; }
         let (needle, ignore_case) = self.parse_find_query(query);
         if needle.is_empty() { self.message = "Empty search".to_string(); return; }
         let before = self.tab().cursor;
@@ -4446,9 +4787,9 @@ impl Editor {
                 count += 1;
                 offset = end_pos.col;
                 if replacement.is_empty() && offset >= self.tab().lines[line_no].len() { break; }
-                if ops.len() > 20_000 { break; }
+                if count >= REPLACE_MATCH_LIMIT { break; }
             }
-            if ops.len() > 20_000 { break; }
+            if count >= REPLACE_MATCH_LIMIT { break; }
             line_no += 1;
         }
         if count > 0 {
@@ -4647,37 +4988,27 @@ impl Editor {
 
     fn collect_files_under(&self, dir: &Path, limit: usize) -> Vec<PickerItem> {
         let mut out = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        let skip: HashSet<&str> = [
-            ".git",
-            "node_modules",
-            "vendor",
-            ".idea",
-            ".vscode",
-            "target",
-            "dist",
-            "build",
-            "__pycache__",
-            ".next",
-            ".nuxt",
-        ]
-        .into_iter()
-        .collect();
-        while let Some(dir) = stack.pop() {
+        let mut stack = vec![(dir.to_path_buf(), workspace::Ignore::parent_rules(&self.root, dir))];
+        let boundary = fs::canonicalize(dir).ok();
+        while let Some((dir, parents)) = stack.pop() {
             if out.len() >= limit { break; }
             let Ok(read) = fs::read_dir(&dir) else { continue; };
+            let rules = parents.enter(&dir);
             let mut dirs = Vec::new();
             let mut files = Vec::new();
             for entry in read.flatten() {
                 let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if path.is_dir() {
-                    if !skip.contains(name.as_str()) { dirs.push(path); }
-                } else if path.is_file() { files.push(path); }
+                let Ok(kind) = entry.file_type() else { continue; };
+                if rules.hides(&path, kind.is_dir(), self.include_ignored) { continue; }
+                if kind.is_dir() { dirs.push(path); }
+                else if kind.is_file() || (kind.is_symlink() && path.is_file() && fs::canonicalize(&path).ok()
+                    .zip(boundary.as_ref()).is_some_and(|(target, base)| target.starts_with(base))) {
+                    files.push(path);
+                }
             }
             dirs.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
             dirs.reverse();
-            for d in dirs { stack.push(d); }
+            for d in dirs { stack.push((d, rules.clone())); }
             files.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
             for p in files {
                 let label = relative_path(&self.root, &p);
@@ -5011,6 +5342,8 @@ impl Editor {
             ("Find in current file (Ctrl+F)", "find dialog, %term = case-sensitive", "find"),
             ("Replace in current file (Ctrl+R)", "search and replace dialog", "replace"),
             ("Toggle sidebar (Ctrl+H)", "hide/show tree, tree focus", "toggle-tree"),
+            ("Toggle include ignored files (palette)", "tree, quick open and project search", "toggle-ignored"),
+            ("Recent files (palette)", "reopen recently viewed project files", "recent-files"),
             ("Focus tree/editor (Ctrl+T)", "switch focus", "focus-tree"),
             ("Toggle word wrap (Alt+Z)", "soft-fold long lines", "toggle-wrap"),
             ("RTL Mode", "right-align editor text, Alt+R", "toggle-rtl"),
@@ -5227,6 +5560,8 @@ impl Editor {
             "replace" => self.replace_prompt(),
             "toggle-tree" => self.toggle_sidebar(),
             "focus-tree" => self.toggle_tree_focus(),
+            "toggle-ignored" => self.toggle_include_ignored(),
+            "recent-files" => self.recent_files_prompt(),
             "toggle-wrap" => self.toggle_word_wrap(),
             "toggle-rtl" => self.toggle_rtl(),
             "toggle-autosave" => self.toggle_autosave(),
@@ -5438,98 +5773,153 @@ impl Editor {
     fn apply_project_replace(&mut self, scope: &Path, query: &str, replacement: &str) -> String {
         let (needle, ignore_case) = parse_search_query(query);
         if needle.is_empty() { return "Empty search".to_string(); }
-        let files = if scope.is_file() {
-            vec![PickerItem { label: String::new(), detail: String::new(), path: Some(scope.to_path_buf()), line: None, action: None }]
-        } else {
-            self.collect_files_under(scope, 3000)
-        };
-        let mut per_file: Vec<(PathBuf, usize)> = Vec::new();
-        let mut total = 0usize;
-        let mut truncated = false;
-        for file in &files {
-            let Some(path) = &file.path else { continue; };
-            let Ok(meta) = fs::metadata(path) else { continue; };
-            if meta.len() > 5 * 1024 * 1024 { continue; }
-            let Ok(text) = fs::read_to_string(path) else { continue; };
-            let mut count = 0usize;
-            for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
-                count += count_matches_in_line(line, &needle, ignore_case);
-                if total + count >= REPLACE_MATCH_LIMIT { truncated = true; break; }
-            }
-            if count > 0 {
-                total += count;
-                per_file.push((path.clone(), count));
-            }
-            if truncated { break; }
+        let mut plan = self.build_replace_plan(scope, &needle, replacement, ignore_case);
+        if plan.files.is_empty() {
+            return format!("No eligible matches{}", plan.skip_summary());
         }
-        if per_file.is_empty() { return "No matches".to_string(); }
-        let mut files_ok = 0usize;
-        let mut applied = 0usize;
-        let mut skipped = 0usize;
-        let mut errors = 0usize;
-        for (path, _) in &per_file {
-            if self.tabs.iter().any(|t| t.path.as_ref() == Some(path) && t.modified) {
-                skipped += 1;
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(path) else { errors += 1; continue; };
-            let crlf = text.contains("\r\n");
-            let norm = text.replace("\r\n", "\n").replace('\r', "\n");
-            let mut out_lines = Vec::new();
-            let mut count = 0usize;
-            for line in norm.lines() {
-                let (replaced, n) = replace_in_line(line, &needle, replacement, ignore_case);
-                count += n;
-                out_lines.push(replaced);
-            }
-            let sep = if crlf { "\r\n" } else { "\n" };
-            let mut new_text = out_lines.join(sep);
-            if norm.ends_with('\n') {
-                new_text.push_str(sep);
-            }
-            if atomic_write_file(path, new_text.as_bytes()).is_err() { errors += 1; continue; }
-            files_ok += 1;
-            applied += count;
-            let mut lf = out_lines.join("\n");
-            if norm.ends_with('\n') { lf.push('\n'); }
-            self.reload_open_tabs_for_path(path, &lf, crlf);
-        }
-        let mut msg = format!("Replaced {applied} in {files_ok} file{}", if files_ok == 1 { "" } else { "s" });
-        if skipped > 0 {
-            msg.push_str(&format!(" ({skipped} skipped: unsaved open buffer{})", if skipped == 1 { "" } else { "s" }));
-        }
-        if errors > 0 {
-            msg.push_str(&format!(" ({errors} failed)"));
-        }
-        if truncated {
-            msg.push_str(" (capped: Narrow your search)");
-        }
-        msg
+        if !self.review_replace_plan(scope, &mut plan) { return "Replace cancelled — no files changed".into(); }
+        self.write_replace_plan(plan, replacement)
     }
 
-    /// Reload open tabs for a file rewritten on disk (project-wide replace).
-    /// Clears undo/redo: stored byte positions refer to the old content.
-    fn reload_open_tabs_for_path(&mut self, path: &Path, new_text: &str, crlf: bool) {
-        for tab in &mut self.tabs {
-            if tab.path.as_ref() != Some(&path.to_path_buf()) {
+    fn build_replace_plan(&self, scope: &Path, needle: &str, replacement: &str, ignore_case: bool) -> ReplacePlan {
+        let single_file = scope.is_file();
+        let boundary = (!single_file).then(|| fs::canonicalize(scope).ok()).flatten();
+        let files = if single_file {
+            vec![scope.to_path_buf()]
+        } else {
+            self.collect_files_under(scope, 3000).into_iter().filter_map(|item| item.path).collect()
+        };
+        let mut plan = ReplacePlan { capped: files.len() >= 3000, ..ReplacePlan::default() };
+        let mut seen = HashSet::new();
+        let mut left = REPLACE_MATCH_LIMIT;
+        for path in files {
+            if left == 0 { plan.capped = true; break; }
+            let Ok(meta) = fs::metadata(&path) else { plan.errors += 1; continue; };
+            if meta.len() > 5 * 1024 * 1024 { plan.unsupported += 1; continue; }
+            let Ok((Some(version), bytes)) = disk::read(&path) else { plan.errors += 1; continue; };
+            if boundary.as_ref().is_some_and(|dir| !version.target().starts_with(dir)) { plan.errors += 1; continue; }
+            if !seen.insert(version.target().to_path_buf()) { continue; }
+            if self.has_dirty_target(&path, &version) { plan.dirty += 1; continue; }
+            if !disk::is_text(&bytes) { plan.unsupported += 1; continue; }
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let (ranges, snippets, capped) = replacement_ranges(text, needle, replacement, ignore_case, left);
+            if bytes.len().saturating_add(ranges.len().saturating_mul(replacement.len().saturating_sub(needle.len()))) > 16 * 1024 * 1024 {
+                plan.unsupported += 1;
                 continue;
             }
-            let mut lines: Vec<String> = new_text.split('\n').map(str::to_string).collect();
-            if lines.is_empty() {
-                lines.push(String::new());
+            if !ranges.is_empty() {
+                left -= ranges.len();
+                plan.files.push(ReplaceFile { path, version, ranges, snippets, selected: true });
             }
-            tab.lines = lines;
-            tab.cursor.line = min(tab.cursor.line, tab.lines.len().saturating_sub(1));
-            tab.cursor.col = clamp_char_boundary(&tab.lines[tab.cursor.line], min(tab.cursor.col, tab.lines[tab.cursor.line].len()));
-            tab.col_offset = 0;
-            tab.row_offset = 0;
-            tab.undo.clear();
-            tab.redo.clear();
-            tab.saved_revision = tab.revision;
-            tab.saved_hash = buffer_hash(&tab.lines);
-            tab.modified = false;
-            tab.crlf = crlf;
+            plan.capped |= capped;
         }
+        plan
+    }
+
+    fn has_dirty_target(&self, path: &Path, version: &disk::Version) -> bool {
+        self.tabs.iter().any(|t| t.modified && (t.path.as_deref() == Some(path)
+            || t.disk.as_ref().is_some_and(|open| open.target() == version.target())))
+    }
+
+    fn review_replace_plan(&mut self, scope: &Path, plan: &mut ReplacePlan) -> bool {
+        let mut selected = 1usize;
+        let mut base_dirty = true;
+        loop {
+            let chosen = plan.files.iter().filter(|f| f.selected).count();
+            let edits: usize = plan.files.iter().filter(|f| f.selected).map(|f| f.ranges.len()).sum();
+            let mut rows = vec![PickerItem { label: format!("Apply {edits} edits in {chosen} files"), detail: "Enter to confirm".into(), path: None, line: None, action: None }];
+            rows.extend(plan.files.iter().map(|f| PickerItem {
+                label: format!("[{}] {}", if f.selected { "x" } else { " " }, escape_control(&relative_path(&self.root, &f.path))),
+                detail: format!("{} edits", f.ranges.len()), path: None, line: None, action: None,
+            }));
+            let title = format!(" Preview replace — {} ", escape_control(&if scope == self.root { ".".into() } else { relative_path(&self.root, scope) }));
+            let hint = format!("Space: toggle · Enter: preview{}", plan.skip_summary());
+            let visible = picker_frame(self.cols, self.rows).list_rows.max(1);
+            let offset = (selected + 1).saturating_sub(visible);
+            let dialog = self.simple_picker_string(&title, "", &hint, &rows[offset..], selected - offset, "", "");
+            let _ = self.present_overlay(&dialog, base_dirty);
+            base_dirty = false;
+            let key = loop {
+                match self.read_key() {
+                    Ok(Some(key)) => break key,
+                    Ok(None) if self.terminal_resized() => { base_dirty = true; break String::new(); }
+                    Ok(None) => {}
+                    Err(_) => return false,
+                }
+            };
+            let key = match self.picker_mouse(&key, selected, rows.len()) {
+                PickerMouse::NotMouse => key,
+                PickerMouse::Handled(i) => { selected = i; continue; }
+                PickerMouse::Cancel => return false,
+                PickerMouse::Activate(i) if offset + i < rows.len() => { selected = offset + i; "\r".into() }
+                PickerMouse::Activate(_) => continue,
+            };
+            match key.as_str() {
+                "\x1b" => return false,
+                "\x1b[A" | "\x10" => selected = selected.saturating_sub(1),
+                "\x1b[B" | "\x0e" => selected = (selected + 1).min(rows.len() - 1),
+                "\x1b[H" | "\x1bOH" => selected = 0,
+                " " if selected > 0 => plan.files[selected - 1].selected ^= true,
+                " " => { let select = chosen != plan.files.len(); for file in &mut plan.files { file.selected = select; } }
+                "\r" | "\n" if selected == 0 && chosen > 0 => return true,
+                "\r" | "\n" if selected > 0 => {
+                    let file = &plan.files[selected - 1];
+                    let mut details = vec![if file.selected { "Exclude this file".into() } else { "Include this file".into() }];
+                    details.extend(file.snippets.iter().cloned());
+                    let filename = escape_control(&relative_path(&self.root, &file.path));
+                    if self.centered_menu(&format!(" {filename} — before / after "), &details) == Some(0) {
+                        plan.files[selected - 1].selected ^= true;
+                    }
+                    base_dirty = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn write_replace_plan(&mut self, plan: ReplacePlan, replacement: &str) -> String {
+        let mut files_ok = 0usize;
+        let mut applied = 0usize;
+        let mut changed = 0usize;
+        let mut errors = 0;
+        for file in plan.files.iter().filter(|f| f.selected) {
+            let (actual, bytes) = match disk::read(&file.path) {
+                Ok(actual) => actual,
+                Err(_) => { errors += 1; continue; }
+            };
+            if !disk::same(Some(&file.version), actual.as_ref()) || self.has_dirty_target(&file.path, &file.version) {
+                changed += 1;
+                continue;
+            }
+            let mut output = Vec::with_capacity(bytes.len());
+            let mut pos = 0;
+            for edit in &file.ranges {
+                output.extend_from_slice(&bytes[pos..edit.start]);
+                output.extend_from_slice(replacement.as_bytes());
+                pos = edit.end;
+            }
+            output.extend_from_slice(&bytes[pos..]);
+            match atomic_write_validated(file.version.target(), &output, || disk::validate(&file.path, actual.as_ref())) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => { changed += 1; continue; }
+                Err(_) => { errors += 1; continue; }
+            }
+            files_ok += 1;
+            applied += file.ranges.len();
+            if let Ok((fresh @ Some(_), bytes)) = disk::read(&file.path) {
+                for tab in self.tabs.iter_mut().filter(|t| !t.modified && (t.path.as_ref() == Some(&file.path)
+                    || t.disk.as_ref().is_some_and(|v| v.target() == file.version.target()))) {
+                    tab.load_bytes(fresh.clone(), &bytes);
+                }
+            }
+        }
+        self.clear_selection();
+        self.line_width_cache = None;
+        self.word_stats = None;
+        let mut msg = format!("Replaced {applied} in {files_ok} file{}{}", if files_ok == 1 { "" } else { "s" }, plan.skip_summary());
+        if changed > 0 { msg.push_str(&format!(" ({changed} changed since preview)")); }
+        if errors > 0 { msg.push_str(&format!(" ({errors} write failures)")); }
+        msg
     }
 
     fn selected_tree_path(&mut self, prefer_current_file: bool) -> PathBuf {
@@ -5586,15 +5976,21 @@ impl Editor {
         let was_dir = new_path.is_dir();
         for tab in &mut self.tabs {
             if tab.path.as_ref() == Some(&path) {
-                tab.path = Some(new_path.clone());
+                tab.set_path(new_path.clone());
                 tab.name = new_path.file_name().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
             } else if was_dir {
                 if let Some(tp) = tab.path.clone() {
                     if let Ok(rest) = tp.strip_prefix(&path) {
-                        tab.path = Some(new_path.join(rest));
+                        tab.set_path(new_path.join(rest));
                     }
                 }
             }
+            if let (Some(p), Some(base)) = (&tab.path, &tab.disk) {
+                if let Ok((Some(fresh), _)) = disk::read(p) {
+                    if fresh.hash == base.hash { tab.disk = Some(fresh); }
+                }
+            }
+            if tab.modified { tab.recovery_revision = None; }
         }
         self.needs_tree_refresh = true;
         self.reveal_path_in_tree(&new_path);
@@ -5643,7 +6039,14 @@ impl Editor {
     fn toggle_sidebar(&mut self) {
         self.sidebar_hidden = !self.sidebar_hidden;
         if self.sidebar_hidden && self.focus == Focus::Tree { self.focus = Focus::Editor; }
+        if !self.sidebar_hidden && self.compact_sidebar_restore.is_some() { self.focus = Focus::Tree; }
         self.message = if self.sidebar_hidden { "Tree hidden" } else { "Tree shown" }.to_string();
+    }
+
+    fn toggle_include_ignored(&mut self) {
+        self.include_ignored = !self.include_ignored;
+        self.needs_tree_refresh = true;
+        self.message = if self.include_ignored { "Including ignored files" } else { "Hiding ignored files" }.into();
     }
 
     fn toggle_word_wrap(&mut self) {
@@ -5669,7 +6072,7 @@ impl Editor {
         self.autosave = !self.autosave;
         self.save_settings();
         if self.autosave {
-            self.autosave_all();
+            self.last_autosave_write.clear();
             self.message = "Autosave on — open files save automatically".to_string();
         } else {
             self.message = "Autosave off".to_string();
@@ -5678,14 +6081,16 @@ impl Editor {
 
     fn set_indent_tabs(&mut self) {
         self.use_spaces = false;
+        self.tab_mut().indent_override = Some(false);
         self.save_settings();
-        self.message = "Indent: Tabs (all languages)".to_string();
+        self.message = "Indent: Tabs".to_string();
     }
 
     fn set_indent_spaces(&mut self) {
         self.use_spaces = true;
+        self.tab_mut().indent_override = Some(true);
         self.save_settings();
-        self.message = "Indent: 4 spaces (all languages)".to_string();
+        self.message = format!("Indent: {} spaces", self.indent_text().len());
     }
 
     /// Re-indent with the configured Tabs/Spaces unit. Formats the selected
@@ -5693,12 +6098,13 @@ impl Editor {
     /// the file so nesting stays right), otherwise the whole file. One undo
     /// entry; the cursor is clamped back onto its line afterwards.
     fn format_indent(&mut self) {
-        let unit = indent_unit(self.use_spaces);
+        if !self.can_edit() { return; }
+        let unit = self.indent_text();
         let (start_line, end_line) = match self.selection_range() {
             Some((a, b)) => (min(a.line, b.line), max(a.line, b.line)),
             None => (0, self.tab().lines.len().saturating_sub(1)),
         };
-        let new_lines = reindent_lines(&self.tab().lines, unit);
+        let new_lines = reindent_lines(&self.tab().lines, &unit);
         let before = self.tab().cursor;
         let mut ops = Vec::new();
         let mut count = 0usize;
@@ -5744,44 +6150,44 @@ impl Editor {
         let _ = atomic_write_file(&self.settings_file(), format_settings_text(self.autosave, self.use_spaces).as_bytes());
     }
 
-    /// Autosave the current tab after an edit (at most one write/sec per
-    /// file). Silent and best-effort: failures keep the buffer modified and
-    /// the recovery file already written. Never prompts (no sudo flow here).
-    fn maybe_autosave(&mut self) {
-        if !self.autosave || self.tab().path.is_none() || !self.tab().modified { return; }
-        let key = self.tab().path.as_ref().unwrap().to_string_lossy().to_string();
-        if self.last_autosave_write.get(&key).map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) { return; }
-        self.last_autosave_write.insert(key, Instant::now());
-        self.autosave_write_current();
-    }
-
-    fn autosave_write_current(&mut self) {
-        let Some(path) = self.tab().path.clone() else { return; };
-        if !self.tab().modified { return; }
-        let text = self.tab().text();
-        if atomic_write_file(&path, text.as_bytes()).is_ok() {
-            self.finish_save(&path, false);
+    fn maintain_buffers(&mut self) -> bool {
+        let mut redraw = self.words_due();
+        if self.last_disk_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            self.last_disk_poll = Some(Instant::now());
+            redraw |= self.poll_disk();
         }
-    }
-
-    /// Save every modified tab that has a path. Used when autosave is
-    /// enabled: on toggle-on and on exit. Skips files that fail (e.g.
-    /// permission denied) without prompting.
-    fn autosave_all(&mut self) {
-        if !self.autosave { return; }
+        self.flush_due_recovery();
+        if !self.autosave { return redraw; }
+        let active = self.tab_index;
         for i in 0..self.tabs.len() {
-            if self.tabs[i].path.is_none() || !self.tabs[i].modified { continue; }
-            let path = self.tabs[i].path.clone().unwrap();
-            let text = self.tabs[i].text();
-            if atomic_write_file(&path, text.as_bytes()).is_ok() {
-                let rev = self.tabs[i].revision;
-                self.tabs[i].saved_revision = rev;
-                self.tabs[i].saved_hash = buffer_hash(&self.tabs[i].lines);
-                self.tabs[i].modified = false;
-                self.delete_recovery_file(&path);
+            let tab = &self.tabs[i];
+            if !tab.modified || tab.conflict || tab.read_only { continue; }
+            let Some(path) = tab.path.clone() else { continue; };
+            if tab.last_edit.is_some_and(|t| t.elapsed() < Duration::from_millis(650))
+                || self.last_autosave_write.get(&tab.id).is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                continue;
+            }
+            self.last_autosave_write.insert(tab.id.clone(), Instant::now());
+            self.tab_index = i;
+            match self.checked_save(&path, false, None, false) {
+                Ok(SaveCheck::Written) => redraw = true,
+                Ok(SaveCheck::Conflict) => {
+                    self.message = "Disk changed — autosave paused".into();
+                    self.message_is_error = true;
+                    redraw = true;
+                }
+                _ => {}
             }
         }
-        self.needs_tree_refresh = true;
+        self.tab_index = active;
+        redraw
+    }
+
+    fn words_due(&self) -> bool {
+        let tab = self.tab();
+        let cached = self.word_stats.as_ref().is_some_and(|(id, rev, _)| *id == tab.id && *rev == tab.revision);
+        let large = tab.large_file || tab.lines.len() > HUGE_SCAN_LIMIT;
+        !cached && (!large || tab.last_edit.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)))
     }
 
     fn toggle_tree_focus(&mut self) {
@@ -5791,6 +6197,7 @@ impl Editor {
             self.message = "Tree shown and focused".to_string();
         } else {
             self.focus = if self.focus == Focus::Tree { Focus::Editor } else { Focus::Tree };
+            if self.focus == Focus::Editor && self.compact_sidebar_restore.is_some() { self.sidebar_hidden = true; }
             self.message = if self.focus == Focus::Tree { "Tree focused" } else { "Editor focused" }.to_string();
         }
     }
@@ -5839,7 +6246,7 @@ impl Editor {
                 return true;
             }
             if self.refresh_autocomplete(true) { return true; }
-            self.insert_text(self.indent_text());
+            self.insert_text(&self.indent_text());
             return true;
         }
         if !self.autocomplete_visible { return false; }
@@ -5853,6 +6260,7 @@ impl Editor {
     }
 
     fn refresh_autocomplete(&mut self, explicit: bool) -> bool {
+        if self.tab().read_only { return false; }
         let Some((mode, prefix, start)) = self.autocomplete_context(explicit) else {
             self.close_autocomplete(); return false;
         };
@@ -5875,6 +6283,7 @@ impl Editor {
     }
 
     fn accept_autocomplete(&mut self) {
+        if self.tab().read_only { self.close_autocomplete(); return; }
         if !self.autocomplete_visible { return; }
         let Some(item) = self.autocomplete_items.get(self.autocomplete_index).cloned() else { self.close_autocomplete(); return; };
         if self.tab().cursor.line != self.autocomplete_line { self.close_autocomplete(); return; }
@@ -5943,45 +6352,55 @@ impl Editor {
     fn session_file(&self) -> PathBuf { self.state_dir().join(format!("session-{}.txt", simple_hash(self.root.to_string_lossy().as_bytes()))) }
     fn recovery_dir(&self) -> PathBuf { let d = self.state_dir().join("recovery"); let _ = fs::create_dir_all(&d); d }
     fn recovery_file_for(&self, tab: &Tab) -> PathBuf {
-        let key = match &tab.path { Some(p) => p.to_string_lossy().to_string(), None => format!("untitled:{}", tab.name) };
-        self.recovery_dir().join(format!("{}.rec", simple_hash(format!("{}\0{}", self.root.to_string_lossy(), key).as_bytes())))
+        self.recovery_dir().join(format!("{}.rec", tab.id))
     }
 
     fn write_recovery_for_current_tab(&mut self) {
         if !self.tab().modified {
-            let file = self.recovery_file_for(self.tab());
-            let _ = fs::remove_file(file);
+            self.delete_recovery_for_tab(self.tab());
             return;
         }
-        let file = self.recovery_file_for(self.tab());
-        let key = file.to_string_lossy().to_string();
-        if self.last_recovery_write.get(&key).map(|t| t.elapsed() < Duration::from_millis(250)).unwrap_or(false) { return; }
-        self.last_recovery_write.insert(key, Instant::now());
+        self.write_recovery(self.tab_index, false);
+    }
+
+    fn flush_due_recovery(&mut self) {
+        for i in 0..self.tabs.len() { self.write_recovery(i, false); }
+    }
+
+    fn flush_recovery(&mut self) {
+        for i in 0..self.tabs.len() { self.write_recovery(i, true); }
+    }
+
+    fn write_recovery(&mut self, index: usize, force: bool) {
+        let tab = &self.tabs[index];
+        if !tab.modified || tab.recovery_revision == Some(tab.revision) { return; }
+        if !force && tab.last_recovery.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) { return; }
+        let file = self.recovery_file_for(tab);
         let root_s = self.root.to_string_lossy().to_string();
-        let path_s = self.tab().path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        let name = self.tab().name.clone();
-        let cursor = self.tab().cursor;
-        let revision = self.tab().revision;
-        let text = self.tab().text();
+        let path_s = tab.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let cursor = tab.cursor;
+        let revision = tab.revision;
+        let text = tab.text();
         let mut data = String::new();
         data.push_str(&format!("root={}\n", escape_state(&root_s)));
         data.push_str(&format!("path={}\n", escape_state(&path_s)));
-        data.push_str(&format!("name={}\n", escape_state(&name)));
+        data.push_str(&format!("name={}\n", escape_state(&tab.name)));
+        data.push_str(&format!("disk={}\n", if tab.disk_unknown { "unknown" } else { tab.disk.as_ref().map(|v| v.hash.as_str()).unwrap_or("missing") }));
+        if let Some(version) = &tab.disk {
+            data.push_str(&format!("target={}\n", escape_state(&version.target().to_string_lossy())));
+        }
         data.push_str(&format!("cursor_line={}\n", cursor.line));
         data.push_str(&format!("cursor_col={}\n", cursor.col));
         data.push_str(&format!("revision={}\n", revision));
         data.push_str("---TEXT---\n");
         data.push_str(&text);
-        let _ = atomic_write_file(&file, data.as_bytes());
+        self.tabs[index].last_recovery = Some(Instant::now());
+        if atomic_write_file(&file, data.as_bytes()).is_ok() {
+            self.tabs[index].recovery_revision = Some(revision);
+        }
     }
 
     fn delete_recovery_for_tab(&self, tab: &Tab) { let _ = fs::remove_file(self.recovery_file_for(tab)); }
-    fn delete_recovery_file(&self, path: &Path) {
-        let mut temp = Tab::empty();
-        temp.path = Some(path.to_path_buf());
-        temp.name = path.file_name().and_then(OsStr::to_str).unwrap_or("Untitled").to_string();
-        self.delete_recovery_for_tab(&temp);
-    }
 
     fn offer_recovery(&mut self) {
         let Ok(entries) = fs::read_dir(self.recovery_dir()) else { return; };
@@ -5993,8 +6412,11 @@ impl Editor {
             let map = parse_state_headers(headers);
             if map.get("root").map(String::as_str) != Some(self.root.to_string_lossy().as_ref()) { continue; }
             let name = map.get("name").cloned().unwrap_or_else(|| "Untitled".to_string());
-            let answer = self.prompt(&format!("Recover unsaved changes for {name}? y/N: "), "");
-            if answer.to_ascii_lowercase() != "y" { let _ = fs::remove_file(&path); continue; }
+            match self.centered_menu(&format!(" Recover {}? ", escape_control(&name)), &["Recover".into(), "Later (keep snapshot)".into(), "Discard snapshot".into()]) {
+                Some(0) => {}
+                Some(2) => { let _ = fs::remove_file(&path); continue; }
+                _ => continue,
+            }
             let path_value = map.get("path").cloned().unwrap_or_default();
             let file_path = if path_value.is_empty() { None } else { Some(PathBuf::from(path_value)) };
             let crlf = text.contains("\r\n");
@@ -6002,8 +6424,19 @@ impl Editor {
             let mut lines: Vec<String> = norm.split('\n').map(str::to_string).collect();
             if lines.is_empty() { lines.push(String::new()); }
             let mut tab = Tab::empty();
-            tab.path = file_path;
+            if let Some(file_path) = file_path { tab.set_path(file_path); }
             tab.name = name.clone();
+            if let Some(id) = path.file_stem().and_then(OsStr::to_str).filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) {
+                tab.id = id.to_string();
+            }
+            if let Some(filename) = &tab.path {
+                match disk::read(filename) {
+                    Ok((Some(version), _)) if map.get("disk") == Some(&version.hash)
+                        && map.get("target").is_some_and(|p| Path::new(p) == version.target()) => tab.disk = Some(version),
+                    Ok((None, _)) if map.get("disk").is_some_and(|v| v == "missing") => {}
+                    _ => { tab.conflict = true; tab.disk_unknown = true; }
+                }
+            }
             tab.lines = lines;
             tab.crlf = crlf;
             tab.cursor.line = map.get("cursor_line").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -6014,16 +6447,26 @@ impl Editor {
             tab.saved_hash = buffer_hash(&tab.lines).wrapping_add(1);
             tab.modified = true;
             tab.revision = map.get("revision").and_then(|v| v.parse().ok()).unwrap_or(1);
-            if self.is_hidden_initial_tab(0, &self.tabs[0]) {
+            tab.recovery_revision = Some(tab.revision);
+            if let Some(i) = self.tabs.iter().position(|t| !t.modified && tab.path.is_some() && t.path == tab.path) {
+                self.tabs[i] = tab; self.tab_index = i;
+            } else if self.is_hidden_initial_tab(0, &self.tabs[0]) {
                 self.tabs[0] = tab; self.tab_index = 0; self.hide_initial_untitled = false;
             } else { self.tabs.push(tab); self.tab_index = self.tabs.len() - 1; }
+            self.focus = Focus::Editor;
             self.message = format!("Recovered {name}");
         }
     }
 
     fn try_restore_session(&mut self) {
-        if self.tabs.len() != 1 || self.tabs[0].path.is_some() { return; }
         let Ok(data) = fs::read_to_string(self.session_file()) else { return; };
+        for line in data.lines() {
+            if line == "include_ignored=1" { self.include_ignored = true; }
+            if let Some(path) = line.strip_prefix("recent=") {
+                if self.recent_files.len() < 30 { self.recent_files.push(PathBuf::from(unescape_state(path))); }
+            }
+        }
+        if self.tabs.len() != 1 || self.tabs[0].path.is_some() { return; }
         let mut tabs = Vec::new();
         let mut saved_tab_index: usize = 0;
         for line in data.lines() {
@@ -6055,7 +6498,6 @@ impl Editor {
             self.hide_initial_untitled = false;
             self.focus = if self.sidebar_hidden { Focus::Editor } else { Focus::Tree };
             self.message = "Session restored".to_string();
-            self.show_welcome = false;
             self.needs_tree_refresh = true;
         }
     }
@@ -6064,7 +6506,11 @@ impl Editor {
         let mut out = String::new();
         out.push_str(&format!("root={}\n", escape_state(self.root.to_string_lossy().as_ref())));
         out.push_str(&format!("tab_index={}\n", self.tab_index));
-        out.push_str(&format!("sidebar_hidden={}\n", if self.sidebar_hidden { 1 } else { 0 }));
+        out.push_str(&format!("sidebar_hidden={}\n", u8::from(self.compact_sidebar_restore.unwrap_or(self.sidebar_hidden))));
+        out.push_str(&format!("include_ignored={}\n", u8::from(self.include_ignored)));
+        for path in &self.recent_files {
+            out.push_str(&format!("recent={}\n", escape_state(&path.to_string_lossy())));
+        }
         for e in &self.expanded { out.push_str(&format!("expanded={}\n", escape_state(e.to_string_lossy().as_ref()))); }
         for tab in &self.tabs {
             if let Some(path) = &tab.path {
@@ -6078,6 +6524,24 @@ impl Editor {
             }
         }
         let _ = atomic_write_file(&self.session_file(), out.as_bytes());
+    }
+
+    fn track_recent(&mut self, path: PathBuf) {
+        self.recent_files.retain(|p| *p != path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(30);
+    }
+
+    fn recent_files_prompt(&mut self) {
+        let paths: Vec<_> = self.recent_files.iter().filter(|p| p.is_file()).cloned().collect();
+        if paths.is_empty() {
+            self.message = "No recent files in this workspace".into();
+            return;
+        }
+        let labels: Vec<_> = paths.iter().map(|p| escape_control(&relative_path(&self.root, p))).collect();
+        if let Some(i) = self.centered_menu(" Recent files ", &labels) {
+            self.open_file(paths[i].clone(), true);
+        }
     }
 }
 
@@ -6210,15 +6674,47 @@ fn relative_path(root: &Path, path: &Path) -> String {
 }
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_impl(path, bytes, true, || Ok(()))
+}
+
+fn atomic_write_validated(path: &Path, bytes: &[u8], validate: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    atomic_write_impl(path, bytes, false, validate)
+}
+
+fn atomic_write_impl(path: &Path, bytes: &[u8], private: bool, validate: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    static WRITE_ID: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-    let tmp = path.with_file_name(format!(".{}.aztmp.{}", path.file_name().and_then(OsStr::to_str).unwrap_or("file"), std::process::id()));
-    fs::write(&tmp, bytes)?;
-    if let Ok(meta) = fs::metadata(path) { let _ = fs::set_permissions(&tmp, meta.permissions()); }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    let permissions = fs::metadata(path).ok().map(|m| m.permissions());
+    if permissions.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(())
+    let (tmp, mut file) = loop {
+        let id = WRITE_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".aztmp-{}-{id}", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)] {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            if private { options.mode(0o600); }
+            else if let Some(permissions) = &permissions { options.mode(permissions.mode() & 0o777); }
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        if !private {
+            if let Some(permissions) = permissions { file.set_permissions(permissions)?; }
+        }
+        drop(file);
+        validate()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
 }
 
 fn current_user_is_root() -> bool {
@@ -6239,10 +6735,21 @@ fn current_user_is_root() -> bool {
 /// (`-S`) and is never placed in argv. Content is staged in a temp file so
 /// a wrong password cannot swallow the document as a second password attempt.
 fn write_file_with_sudo(path: &Path, bytes: &[u8], password: &str) -> Result<(), String> {
-    let tmp = env::temp_dir().join(format!("az-save-{}.tmp", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = env::temp_dir().join(format!("az-save-{}-{nonce}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut staged = options.open(&tmp).map_err(|err| format!("could not stage save ({err})"))?;
+    if let Err(err) = staged.write_all(bytes) {
+        drop(staged);
+        let _ = fs::remove_file(&tmp);
         return Err(format!("could not stage save ({err})"));
     }
+    drop(staged);
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let spawn = Command::new("sudo")
         .args([
@@ -6623,6 +7130,22 @@ fn parse_search_query(query: &str) -> (String, bool) {
         (query.to_string(), true)
     }
 }
+
+fn find_ranges(lines: &[String], needle: &str, ignore_case: bool) -> (Vec<(Pos, Pos)>, bool) {
+    let mut matches = Vec::new();
+    if needle.is_empty() { return (matches, false); }
+    let folded;
+    let needle = if ignore_case { folded = needle.to_ascii_lowercase(); &folded } else { needle };
+    for (line, text) in lines.iter().enumerate() {
+        let folded;
+        let hay = if ignore_case { folded = text.to_ascii_lowercase(); &folded } else { text };
+        for (col, hit) in hay.match_indices(needle) {
+            if matches.len() >= REPLACE_MATCH_LIMIT { return (matches, true); }
+            matches.push((Pos { line, col }, Pos { line, col: col + hit.len() }));
+        }
+    }
+    (matches, false)
+}
 fn project_line_matches(line: &str, needle: &str, ignore_case: bool) -> bool {
     if needle.is_empty() {
         return false;
@@ -6658,8 +7181,42 @@ fn count_matches_in_line(line: &str, needle: &str, ignore_case: bool) -> usize {
     count
 }
 
+fn replacement_ranges(text: &str, needle: &str, replacement: &str, ignore_case: bool, limit: usize) -> (Vec<std::ops::Range<usize>>, Vec<String>, bool) {
+    let mut ranges = Vec::new();
+    let mut snippets = Vec::new();
+    if needle.is_empty() { return (ranges, snippets, false); }
+    let folded;
+    let needle = if ignore_case { folded = needle.to_ascii_lowercase(); &folded } else { needle };
+    let mut offset = 0;
+    let mut snippet_count = 0;
+    for (line_nr, line) in text.split_inclusive('\n').enumerate() {
+        let folded;
+        let hay = if ignore_case { folded = line.to_ascii_lowercase(); &folded } else { line };
+        let mut first = None;
+        let mut capped = false;
+        for (pos, found) in hay.match_indices(needle) {
+            if ranges.len() == limit { capped = true; break; }
+            first.get_or_insert(pos);
+            ranges.push(offset + pos..offset + pos + found.len());
+        }
+        if let Some(pos) = first.filter(|_| snippet_count < 5) {
+            let start = clamp_char_boundary(line, pos.saturating_sub(20));
+            let tail = pos + needle.len();
+            let end = clamp_char_boundary(line, tail.saturating_add(30).min(line.len()));
+            let after = format!("{}{}{}", &line[start..pos], truncate_plain(replacement, 36), &line[tail..end]);
+            snippets.push(format!("L{} − {}", line_nr + 1, escape_control(truncate_plain(&line[start..end], 90).trim_end())));
+            snippets.push(format!("L{} + {}", line_nr + 1, escape_control(after.trim_end())));
+            snippet_count += 1;
+        }
+        if capped { return (ranges, snippets, true); }
+        offset += line.len();
+    }
+    (ranges, snippets, false)
+}
+
 /// Replace all non-overlapping occurrences of `needle` in one line,
 /// returning the new line plus the replacement count.
+#[cfg(test)]
 fn replace_in_line(line: &str, needle: &str, replacement: &str, ignore_case: bool) -> (String, usize) {
     if needle.is_empty() {
         return (line.to_string(), 0);
@@ -6837,9 +7394,12 @@ fn titlebar_layout(cols: usize, mode: &str, full_clock: &str) -> TitlebarLayout 
     let short_clock = if short_time.is_empty() { String::new() } else { format!(" {short_time} ") };
     let full_clock_width = visual_width(&full_clock);
     let short_clock_width = visual_width(&short_clock);
-    let (clock, clock_width) = if cols >= prefix_width + quit_width + full_clock_width {
+    let actions = [(" Open ", "quick-open"), (" Commands ", "commands"), (" Shortcuts ", "shortcuts")];
+    let action_width: usize = actions.iter().map(|(label, _)| visual_width(label) + 1).sum();
+    let room_for_clock = prefix_width + quit_width + action_width;
+    let (clock, clock_width) = if cols >= room_for_clock + full_clock_width {
         (full_clock, full_clock_width)
-    } else if cols >= prefix_width + quit_width + short_clock_width {
+    } else if cols >= room_for_clock + short_clock_width {
         (short_clock, short_clock_width)
     } else {
         (String::new(), 0)
@@ -6848,7 +7408,7 @@ fn titlebar_layout(cols: usize, mode: &str, full_clock: &str) -> TitlebarLayout 
     let quit_start = cols.saturating_sub(right_width) + 1;
     let mut next_cell = prefix_width + 1;
     let mut buttons = Vec::new();
-    for (label, action) in [(" Open ", "quick-open"), (" Commands ", "commands"), (" Shortcuts ", "shortcuts")] {
+    for (label, action) in actions {
         let label_width = visual_width(label);
         let occupied = 1 + label_width;
         if next_cell + occupied - 1 >= quit_start {
@@ -6864,7 +7424,7 @@ fn titlebar_layout(cols: usize, mode: &str, full_clock: &str) -> TitlebarLayout 
 fn status_chip_action(text: &str) -> Option<StatusClickAction> {
     if text == " autosave:on " || text == " autosave:off " {
         Some(StatusClickAction::ToggleAutosave)
-    } else if text == " tabs " || text == " spaces:4 " {
+    } else if text == " tabs " || text.starts_with(" spaces:") {
         Some(StatusClickAction::ToggleIndent)
     } else if text == " tree shown " || text == " tree hidden " {
         Some(StatusClickAction::ToggleTree)
@@ -7604,6 +8164,8 @@ fn stty_command() -> Command {
     let mut cmd = Command::new("stty");
     if let Ok(tty) = File::open("/dev/tty") {
         cmd.stdin(tty);
+    } else {
+        cmd.stdin(Stdio::inherit());
     }
     cmd
 }
@@ -7718,36 +8280,6 @@ fn is_newer_version(remote: &str, local: &str) -> bool {
         }
     }
     false
-}
-
-fn fetch_remote_version() -> Option<String> {
-    if env::var("AZ_NO_UPDATE_CHECK").is_ok() {
-        return None;
-    }
-    fetch_remote_version_now()
-}
-
-/// Raw version fetch without the opt-out check, for the explicit palette
-/// command (short curl timeout, silent on any failure like the caller).
-fn fetch_remote_version_now() -> Option<String> {
-    let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "5", UPDATE_CHECK_URL])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_remote_version(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// Returns the newer remote version, if any. Never blocks long, never errors.
-fn check_for_updates() -> Option<String> {
-    let remote = fetch_remote_version()?;
-    if is_newer_version(&remote, env!("CARGO_PKG_VERSION")) {
-        Some(remote)
-    } else {
-        None
-    }
 }
 
 fn osc52_sequence(text: &str) -> String {
@@ -8050,8 +8582,9 @@ mod tests {
             assert_eq!(total, cols, "titlebar should use exactly the terminal width");
         }
         let narrow = titlebar_layout(30, "editor", clock);
-        assert_eq!(narrow.clock, " 06:43 ");
-        assert!(narrow.buttons.is_empty());
+        assert!(narrow.clock.is_empty());
+        assert_eq!(narrow.buttons[0].1, "quick-open");
+        assert!(titlebar_layout(40, "editor", clock).buttons.iter().any(|b| b.1 == "commands"));
         assert_eq!(titlebar_layout(80, "editor", clock).buttons.len(), 3);
     }
 
@@ -9593,8 +10126,8 @@ mod tests {
             job.count = 1;
             job
         });
-        assert!(search.contains(" Search & Replace "));
-        assert!(search.contains("Replace all"));
+        assert!(search.contains(" Replace in Folder "));
+        assert!(search.contains("Preview"));
         assert!(search.contains("╠"));
         assert!(search.contains(" 1 match"));
         assert_eq!(geom.height, 9);
@@ -9605,15 +10138,17 @@ mod tests {
         assert!(!menu.contains(BIDI_LRI));
         assert!(menu.contains("╠"));
         assert!(menu.contains(" 1 Cut"));
-        let (find, find_geom) = ed.find_dialog_text("foo", 3, 0);
+        ed.find_highlights = find_ranges(&ed.tab().lines, "foo", true).0;
+        let (find, buttons) = ed.find_bar_text("foo", 3, 0, false, Some(0), false);
         assert!(find.contains(" Find "));
         assert!(find.contains(" Next "));
         assert!(find.contains(" Close "));
-        assert!(find.contains(" 1 match"));
+        assert!(find.contains(" 1 of 1"));
+        assert!(find.contains("Case sensitive"));
         assert!(!find.contains("Replace"));
         assert!(!find.contains("Path"));
-        assert_eq!(find_geom.height, 7);
-        assert!(find_geom.row + find_geom.height - 1 < ed.rows);
+        assert_eq!(buttons[2].1, ed.cols);
+        assert!(find.contains("\x1b[23;1H"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9886,7 +10421,7 @@ mod tests {
             job
         });
         assert!(search.contains(BIDI_LRI) && search.contains(BIDI_PDI));
-        let (find, _) = ed.find_dialog_text("foo", 3, 0);
+        let (find, _) = ed.find_bar_text("foo", 3, 0, false, None, false);
         assert!(find.contains(BIDI_LRI) && find.contains(BIDI_PDI));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9918,5 +10453,119 @@ mod tests {
         assert!(menu_ltr[line_start_ltr..row_ltr].ends_with(' '));
         assert!(!menu_ltr[line_start_ltr..row_ltr].ends_with("  "));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let dir = env::temp_dir().join(format!("az-test-{}", Tab::empty().id));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn editor(&self, rel: &str) -> Editor {
+            Editor::new(vec!["az".into(), self.0.join(rel).to_string_lossy().into_owned()])
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn manual_and_automatic_saves_share_the_conflict_guard() {
+        let dir = TestDir::new();
+        let path = dir.0.join("a.txt");
+        fs::write(&path, "old disk").unwrap();
+        let mut ed = dir.editor("a.txt");
+        ed.tab_mut().lines[0] = "in-memory edits".into();
+        ed.tab_mut().modified = true;
+        fs::write(&path, "external edit").unwrap();
+        for allow_sudo in [true, false] {
+            assert!(matches!(ed.checked_save(&path, false, None, allow_sudo), Ok(SaveCheck::Conflict)));
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external edit");
+        assert!(ed.tab().modified && ed.tab().conflict);
+    }
+
+    #[test]
+    fn unsupported_encoding_is_read_only_even_on_save_as() {
+        let dir = TestDir::new();
+        let path = dir.0.join("data");
+        let contents = b"\xff\0abc";
+        fs::write(&path, contents).unwrap();
+        let mut ed = dir.editor("data");
+        let before = ed.tab().lines.clone();
+        ed.delete_current_line();
+        ed.insert_text("oops");
+        assert_eq!(ed.tab().lines, before);
+        assert!(ed.checked_save(&path, false, None, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), contents);
+    }
+
+    #[test]
+    fn replacement_plans_cap_and_preserve_line_endings_and_skip_changed_files() {
+        let dir = TestDir::new();
+        let a = dir.0.join("a.txt");
+        let b = dir.0.join("b.txt");
+        let c = dir.0.join("c.txt");
+        fs::write(&a, "foo\r\nfoo\n").unwrap();
+        fs::write(&b, "foo\r\n").unwrap();
+        fs::write(&c, "foo\n".repeat(REPLACE_MATCH_LIMIT + 20)).unwrap();
+        let mut ed = dir.editor("");
+        let mut plan = ed.build_replace_plan(&dir.0, "foo", "bar", false);
+        assert!(plan.capped);
+        assert_eq!(plan.files.iter().map(|f| f.ranges.len()).sum::<usize>(), REPLACE_MATCH_LIMIT);
+        plan.files.iter_mut().find(|f| f.path == c).unwrap().selected = false;
+        fs::write(&b, "external foo\n").unwrap();
+        let result = ed.write_replace_plan(plan, "bar");
+        assert!(result.contains("Replaced 2 in 1 file"));
+        assert!(result.contains("1 changed since preview"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "bar\r\nbar\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "external foo\n");
+        assert!(fs::read_to_string(&c).unwrap().starts_with("foo\n"));
+    }
+
+    #[test]
+    fn nested_project_rules_are_used_by_tree_and_search_with_a_shared_override() {
+        let dir = TestDir::new();
+        let src = dir.0.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(dir.0.join(".gitignore"), "*.log\n!keep.log\n").unwrap();
+        fs::write(dir.0.join(".editorconfig"), "root = true\n[*]\nindent_style = space\nindent_size = 2\n").unwrap();
+        fs::write(src.join(".editorconfig"), "[*.{rs,toml}]\nindent_size = 3\n").unwrap();
+        for name in ["a.log", "keep.log", "lib.rs"] {
+            fs::write(src.join(name), "text").unwrap();
+        }
+        let mut ed = dir.editor("src/lib.rs");
+        assert_eq!(ed.indent_text(), "   ");
+        ed.root = dir.0.clone();
+        ed.expanded.extend([dir.0.clone(), src.clone()]);
+        ed.refresh_tree();
+        assert!(!ed.tree_rows.iter().any(|row| row.path.ends_with("a.log")));
+        assert!(ed.tree_rows.iter().any(|row| row.path.ends_with("keep.log")));
+        assert!(!ed.collect_quick_open_files(100).iter().any(|item| item.label.ends_with("a.log")));
+        ed.toggle_include_ignored();
+        ed.refresh_tree();
+        assert!(ed.tree_rows.iter().any(|row| row.path.ends_with("a.log")));
+        assert!(ed.collect_quick_open_files(100).iter().any(|item| item.label.ends_with("a.log")));
+    }
+
+    #[test]
+    fn compact_tabs_keep_a_long_active_name_and_new_tab_button_clickable() {
+        let mut ed = Editor::new(vec!["az".into()]);
+        for _ in 0..9 { ed.new_tab(true); }
+        ed.tab_mut().name = "long-title-with-字-wide.txt".into();
+        ed.apply_terminal_size(14, 40);
+        let (prefix, widths) = ed.topbar_tab_widths();
+        assert_eq!(prefix, 0);
+        let total = widths.iter().sum::<usize>();
+        assert!(total <= 40);
+        assert_eq!(tab_hit_index(prefix, &widths, total), Some(ed.visible_tab_indexes().len()));
+        assert!(ed.visible_tab_indexes().contains(&ed.tab_index));
+        let tabbar = ed.render_tabs_text("");
+        assert!(tabbar.contains("…"));
+        assert!(tabbar.contains(" + "));
+        assert_eq!(ed.titlebar_button_action(7), Some("tree-drawer"));
     }
 }

@@ -1,31 +1,31 @@
-# az 4.9 — User Manual
+# az 4.10 — User Manual
 
 `az` is a ridiculously fast, lightweight & sane terminal text editor built in Rust. Batteries included. Open fast, type immediately, stay keyboard-first.
 
 ## 1. Install & Run
 
 ```sh
-./install.sh              # prebuilt v4.9.0 package for your OS (.deb / .exe, icons from logo.png)
+./install.sh              # prebuilt v4.10.0 package for your OS
 ./compile-and-install.sh  # build from source instead (installs ~/.local/bin/az)
 az --help
 az --version
 ```
 
-Requirements for source builds: `cargo` (recommended) or `rustc`. No external Rust crates. The 4.9.0 release publishes versioned Linux, macOS, and Windows packages (+ `az-icon.ico`, `logo.png`).
+Requirements for source builds: `cargo` (recommended) or `rustc`. No external Rust crates. GitHub releases publish versioned Linux, macOS, and Windows packages.
 
 Remote install (also upgrades an existing install in place):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/arazgholami/az/refs/heads/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/arazgray/az/refs/heads/main/install.sh | sh
 ```
 
-On every launch `az` checks GitHub for a newer release (short timeout, silent when offline). When one exists, a dialog offers `Update and restart` (Enter) or `Later` (Esc) — no command to retype. Updating runs the installer with the terminal restored, so progress and password prompts stay visible, then shows `Updated <old> → <new>` with `Restart now` (Enter) or `Stay in editor` (Esc). Restart replaces the process in place; the saved session restores your tabs. `Ctrl+P` → `Check for update` runs the same check on demand at any time (an explicit request beats the `AZ_NO_UPDATE_CHECK` startup opt-out). Set `AZ_NO_UPDATE_CHECK=1` to skip the automatic check.
+`az` draws the editor first, then checks for updates without blocking input. It reuses the last successful automatic check for up to 24 hours. An available update appears in the status bar; `Alt+U` or `Ctrl+P` → `Check for update` opens the update flow. The installer runs with the terminal restored. Set `AZ_NO_UPDATE_CHECK=1` to skip automatic checks; manual checks still work.
 
 ## 2. Opening Things
 
 ```sh
 az file.php          # open file (parent dir becomes project root)
-az project/          # open folder (tree focused, welcome screen)
+az project/          # open folder (workspace screen or restored session)
 az file.php:20       # open file at line 20
 az :20               # open CWD, same as `az .` (line arg ignored for folders)
 az newfile.txt       # non-existent path -> new file tab with that path
@@ -39,7 +39,7 @@ Launch flags (all persisted to `settings.txt`, CLI beats the file):
 (`--tabs` / `--spaces`), `--wrap` / `--no-wrap`, `--rtl` / `--no-rtl`.
 Unknown `--flags` are ignored; `--` ends flag parsing (`az -- --weird`).
 
-If you pass a folder, you start in the tree. Press `Enter` on a file to edit, or `Ctrl+O` to quick-open.
+The empty workspace offers **Open file**, **Recent files**, and **Shortcuts**. Press `Enter` on a file in the focused tree or `Ctrl+O` from anywhere. `Ctrl+P` → **Recent files** works even while editing.
 
 ## 3. Screen Layout
 
@@ -54,7 +54,7 @@ If you pass a folder, you start in the tree. Press `Enter` on a file to edit, or
   └ popups: welcome, shortcuts (Ctrl+K), quick open (Ctrl+O), palette (Ctrl+P) ┘
 ```
 
-- Titlebar: blue `az` chip + mode (`editor`/`tree`) chip, clickable plain-text buttons (`Open` → quick open, `Commands` → palette, `Shortcuts` → shortcut list), red `Quit` button left of the clock — full-width separator below. The project root occupies the tree side of the tab row, with child entries directly below it. On narrow terminals it shortens the clock and hides buttons that do not fit; Quit remains aligned and clickable. Tab bar under the separator, above the editor: at most nine tabs, windowed around the current one (`1:name` numbers that window), `*` = modified, inactive tabs shaded lighter. Click a tab to switch, middle-click to close. `+` at the end opens an empty unsaved tab (middle-click and right-click on `+` do nothing).
+- Titlebar: clickable **Open**, **Commands**, **Shortcuts**, and **Quit**. The clock gives up space before commands do. At 54 columns or fewer the sidebar starts collapsed; click **Tree** or press `Ctrl+T` to open the drawer. Picking a file closes it. The tab bar always keeps the active tab and `+` visible, shortening names as needed. `*` marks modified tabs. Click a tab to switch, middle-click to close, or click `+` for an empty unsaved tab.
 - Tree: `▾` open dir, `▸` closed dir. Colors by extension (PHP purple, HTML orange, JS yellow, shell rc files red, etc.). The selected row is a highlight. The blinking caret is only in the editor.
 - Gutter: line numbers, min width 4.
 - Status: one chip per item — path, state (`modified`, orange, only when the text differs from the last save), syntax (purple), tree (`tree shown/hidden`), `wrap` (green, only when word wrap is on), `rtl` (yellow, only when RTL is on), `autosave:on/off`, and `tabs` / `spaces:4` (indent style) | message (flashes light blue on change, red on a permission error, then one clear frame) | stats (yellow). Click the tree chip to show/hide the sidebar, the autosave chip to toggle it, or the indent chip to switch between Tabs and Spaces. `Col` is the screen column. On a narrow terminal optional chips drop so the message stays. Prompts blink light blue until answered. The root-password prompt blinks red.
@@ -71,15 +71,15 @@ If you pass a folder, you start in the tree. Press `Enter` on a file to edit, or
 | `Ctrl+S` | Save (asks `Filename:` for an unsaved tab) |
 | `Ctrl+O` | Quick open file / symbol / `file:line` / `:line` |
 | `Ctrl+P` | Command palette |
-| `Ctrl+F` | Find dialog for this file (`%term` = case-sensitive) |
+| `Ctrl+F` | Find bar for this file (highlighted matches and case toggle) |
 | `Ctrl+L` | Find next (uses last pattern; also inside the find dialog) |
 | `Ctrl+R` | Search & replace dialog |
 | `Ctrl+G` | Go to line |
 | `Ctrl+T` | Toggle tree focus (shows tree if hidden) |
 | `Ctrl+H` | Hide/show tree — **tree focus only**. In editor, `0x08` acts as Backspace for terminals sending `^H` |
 | `Ctrl+N` | New empty unsaved tab |
-| `Ctrl+D` | Close tab (asks if modified) |
-| `Ctrl+Q` | Quit (asks if any tab modified) |
+| `Ctrl+D` | Close tab (Save / Discard / Cancel if modified) |
+| `Ctrl+Q` | Quit (review modified tabs) |
 | `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | Undo / Redo |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+A` | Copy / Cut / Paste / Select all. A confirmed OS copy pastes from the system clipboard; `Copied (OSC52)` pastes the editor text |
 | `Ctrl+W` / `Ctrl+Backspace` | Delete current line |
@@ -153,25 +153,27 @@ Type to fuzzy-match files + symbols. Forms:
 - `:20` -> go to line in current file
 - Empty -> first 14 files
 
-Skips: `.git node_modules vendor .idea .vscode target dist build __pycache__ .next .nuxt`. Limit 2500 files, symbols from first 600 programming files <1MB.
+The tree, Quick Open, Find in Files, and Replace in Files share project `.gitignore` rules and a built-in generated-directory list. `Ctrl+P` → **Toggle include ignored files** includes those paths for the workspace; `.git` itself is always excluded. Quick Open considers up to 2,500 files, with symbols from programming files under 1 MB.
 
 ### Command Palette (`Ctrl+P`)
 `Save, Save as, New file/folder, Rename/Delete, Go to line, Go to Start/End of Line, Go to Start/End of File, Welcome, Author, Contact, Support, Check for update, Undo, Redo, Select all, Find in files, Replace in files, Set syntax …, Find/Replace, Toggle sidebar, Focus tree/editor, Toggle word wrap (Alt+Z), Enable/Disable RTL Mode (Alt+R), Enable/Disable autosave, Indent with Tabs / Spaces, Format selection or file, Close tab, Keyboard shortcuts, Quit`. `Author`, `Contact`, and `Support` all open the same dialog: az, made by Araz Gray, `arazgray.com`, and `hi@arazgray.com`. Every row shows its shortcut or access hint in parentheses; the 150+ language rows show their `set <name>` filter instead — `Alt+L` jumps straight there. Type `set php` to force language. `Welcome` opens the welcome dialog again. The same keys are listed in `Ctrl+K`.
 
 ### Autosave & Indent (`Ctrl+P`)
-`Enable autosave` / `Disable autosave` saves every open file that has a path automatically after edits (at most one write per second per file, silent — it never asks for a password and skips files it cannot write). Turning autosave on saves all dirty tabs immediately; quitting with autosave on saves them too. `Indent with Tabs` / `Indent with Spaces (4)` switches the `Tab` key and the auto-indent unit for all languages. Both choices persist in `settings.txt` under the state dir (`$XDG_STATE_HOME/az-rust` or `~/.local/state/az-rust`). You can also click `autosave:on/off` in the status bar to toggle autosave, or click `tabs` / `spaces:4` to switch indent style.
+**Autosave** saves named dirty tabs after a short typing pause, at most once per second per file. It pauses on disk conflicts, skips files it cannot write, and never asks for a password. Untitled tabs are recovered separately but still need a filename to save.
+
+`az` reads `.editorconfig` for `indent_style` and `indent_size` (1–16 spaces, including `indent_size = tab` with `tab_width`). Closer files and later matching sections win; `root = true` stops the lookup. The indentation chip and palette commands can override the current tab and change the default for files without a project setting. Without config, the default is tabs or four spaces. Existing tab characters still display four cells.
 
 `Format selection or file` re-indents with the configured Tabs/Spaces unit: the selected lines when there is a selection, otherwise the whole file. One undo entry.
 
 ### Find
-`Ctrl+F` opens the Find dialog for the current file:
-- One query field. The count updates as you type (`%Foo` = case-sensitive). `Enter` or Next jumps to the next match and leaves the dialog open. `Tab` moves across the query, Next, and Close. `Esc`, Close, or a click outside closes it. `Ctrl+L` finds the next match with the last pattern.
+`Ctrl+F` opens a two-row Find bar and highlights matches in the file. The count shows the current position (`3 of 12`). Press `Enter`, `Down`, or `Ctrl+L` for the next match, `Up` for the previous match, and `Esc` to close. Click **Case sensitive** (compact label **Aa**) or focus it with `Tab` to toggle it. `%Foo` is still accepted as a case-sensitive query. `Ctrl+L` repeats the last search from the editor.
 
 ### Replace
 `Ctrl+R` opens Search & Replace for the current file. `Ctrl+Shift+H` opens the same dialog on the project:
 - Path, find, and replace are editable. An empty path, or the path of the current file, means this buffer. A directory searches that folder. Another file rewrites that file.
-- The count under the fields updates as you type (`%Foo` = case-sensitive). The button is **Replace all**; `Tab` / `Shift+Tab` move across the fields, Replace all, and Cancel. `Enter` replaces every match in the target and leaves the dialog open so the count refreshes. `Esc`, Cancel, or a click outside closes it. `Ctrl+L` finds the next match in the current buffer.
-- Project replace keeps the caps (3000 files, files over 5MB skipped, 10k matches). Open tabs with unsaved edits are skipped. A file that used CRLF is written back with CRLF. Replace in the current buffer is one undo entry.
+- The title names the scope, and the count updates as you type (`%Foo` = case-sensitive). **Replace all** applies directly to the current buffer in one undo entry; other files or folders require a **Preview** first.
+- The project preview lists files and edit counts. Press `Enter` on a file for before/after snippets, `Space` to toggle inclusion, or select **Apply** to confirm only the selected files. `Esc` cancels without writing. Changes made on disk after preview and open dirty buffers are skipped.
+- Project replacement considers up to 3,000 files (individual files over 5 MB are skipped) and applies at most 10,000 edits. Unchanged bytes, including line endings, are preserved.
 
 ### Find in Files (palette or `Ctrl+Shift+O`)
 Separate modal from Quick Open. Type to live-search file contents across the opened folder:
@@ -181,7 +183,7 @@ Separate modal from Quick Open. Type to live-search file contents across the ope
 - Requires a Kitty-protocol terminal for the direct shortcut (`CSI-u`); otherwise use `Ctrl+P` → `Find in files`. (`Ctrl+Shift+O` is used because most terminals reserve `Ctrl+Shift+F` for their own search.)
 
 ### Replace in Files (palette or `Ctrl+Shift+H`)
-Same dialog as Replace, opened on the project root (or a sidebar folder via right-click → `Search & Replace here`). The count is the confirmation. There is no extra y/N prompt. Requires a Kitty-protocol terminal for the direct shortcut; otherwise use `Ctrl+P` → `Replace in files`.
+Same dialog as Replace, explicitly scoped to `.` (the project root) or a sidebar folder via right-click → **Search & Replace here**. Disk changes require the preview and explicit **Apply**. The direct shortcut requires a terminal that sends the modified key; otherwise use `Ctrl+P` → **Replace in files**.
 
 ### Go to Line / Start / End
 - `Ctrl+G`, `:20` in quick open, or `az file:20` for a numbered line. Clamps to EOF.
@@ -221,10 +223,12 @@ Requires a terminal with SGR mouse reporting (`1000`/`1002`/`1006`; most modern 
 State dir: `$XDG_STATE_HOME/az-rust` or `~/.local/state/az-rust`.
 
 - `session-<hash>.txt`: per-project open tabs, cursor, `tab_index`, expanded dirs. Restored only when starting from empty Untitled (folder open).
-- `recovery/<hash>.rec`: unsaved buffers, throttled to 1 write/250ms per tab. Deleted on save/close.
-- On launch, `Recover unsaved changes for NAME? y/N` per file. `y` restores as modified tab, `N` deletes recovery.
+- `recovery/<buffer-id>.rec`: one snapshot per unsaved buffer, even for multiple Untitled tabs. The latest edits flush after a short idle; saving or discarding removes the snapshot.
+- On launch, choose **Recover**, **Later (keep snapshot)**, or **Discard snapshot**. Recovery never silently overwrites a changed disk file.
 
-Atomic saves: write temp `.NAME.aztmp.PID` then rename, preserving permissions. If that fails with permission denied, the status line blinks red and asks `Permission denied. Root password:` (characters show as `*`). `Enter` writes the buffer as root via `sudo -S` (the password is sent on stdin, never on the command line). `Esc` or an empty entry cancels. A wrong password blinks the sudo error in red. This does not run when `az` is already root.
+**File Changed on Disk:** Clean files reload while preserving the cursor where possible. A dirty file keeps your edits and pauses autosave; press `Ctrl+S` to compare, save a copy, reload and discard, or explicitly overwrite. Normal saves use an atomic rename, preserve permissions, and write through symlinks to their targets without replacing the link. Binary or invalid UTF-8 files open read-only.
+
+If a manual Unix save fails with permission denied, `az` can ask for the root password. The password is sent to `sudo` on stdin, never on the command line. `Esc` cancels.
 
 ## 7. Copy/Paste
 
@@ -242,9 +246,9 @@ Atomic saves: write temp `.NAME.aztmp.PID` then rename, preserving permissions. 
 | `Alt+1-9` doesn't switch | Terminal sends `Esc+num`. Press `Esc` alone to see hints, then `Esc 1`. Or enable Alt-as-Esc in terminal settings. |
 | Quick open slow / missing files | Large `target/` ignored by default, but 600-file symbol scan can still stall on huge repos. Open subfolder as root to narrow scope. |
 | Clock frozen | Topbar clock caches per minute + per render; minute change triggers re-render. Normal. |
-| Recovery prompt loop | `~/.local/state/az-rust/recovery/*.rec` — delete stale files if you always answer `N`. |
+| Recovery prompts again | **Later** keeps the snapshot. Choose **Discard snapshot** only if you no longer need it. |
 | `az file:20` opens file named `file:20` | Fixed in 2.0.1+: colon splits line. Quote paths with spaces. |
-| Narrow terminal (<40 cols) | Picker clamps to `cols-2`, tree min 18. Hide tree (`Ctrl+H` in tree) for more width. |
+| Narrow terminal | At 54 columns or fewer, use the **Tree** button or `Ctrl+T` to show/hide the sidebar. |
 | Copy says `Copied` but outside paste is empty | Plain `Copied` means a clipboard tool or the Wayland compositor accepted the text. `Copied (OSC52)` means only the terminal sequence was sent (common miss in Guake/VTE). On Wayland, `az` speaks `ext-data-control` itself when `wl-copy` is not installed. In tmux set `set -g set-clipboard on`. |
 | `sudo az` says command not found | `sudo` does not search `~/.local/bin`. Re-run `./build.sh` and approve the prompt so it can install `/usr/local/bin/az`. |
 | Save says permission denied | The status line blinks red and asks for the root password, then saves with `sudo`. `Esc` cancels. |
@@ -258,8 +262,8 @@ Atomic saves: write temp `.NAME.aztmp.PID` then rename, preserving permissions. 
 - No regex search, no multi-cursor.
 - Mouse: click + drag-select + wheel supported in tree/editor; requires a terminal with SGR mouse reporting (`1000`/`1002`/`1006`).
 - Undo `revision` stays monotonic so redo keeps working. `modified` clears when the buffer matches the last save, including an undo back to that text.
-- Replace in the current buffer caps at 20k operations. Find in files shows 80 results. Quick open shows 14. Symbol and project scans stay inside those caps and advance a chunk at a time while the dialog is open.
-- Binary files open via lossy UTF-8; saving rewrites as UTF-8.
+- In-file Find and replace use a 10,000-match cap. Find in Files shows 80 results. Quick Open shows 14. Project scans advance in chunks while the dialog is open.
+- The read-only preview of binary and non-UTF-8 files is lossy; it is not a hex editor or an encoding converter.
 
 ## 10. Tips
 

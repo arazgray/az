@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture az's real welcome screen as the README PNG (POSIX + Pillow)."""
+"""Capture az's real terminal UI as the README PNG (POSIX + Pillow)."""
 
 from __future__ import annotations
 
@@ -145,6 +145,7 @@ def font_or_default(path: str, size: int):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", default="README.md", help="file to show behind the welcome dialog")
+    parser.add_argument("--view", choices=("welcome", "editor"), default="welcome", help="which UI to capture")
     parser.add_argument("--output", default=str(ROOT / "screenshot.png"), help="destination PNG")
     parser.add_argument("--cols", type=int, default=168)
     parser.add_argument("--rows", type=int, default=45)
@@ -183,12 +184,13 @@ def main() -> None:
         os.close(slave)
         try:
             drain(master, output, 0.8)
-            os.write(master, b"\x1bw")  # Alt+W opens the current welcome screen.
-            drain(master, output, 0.5)
+            if args.view == "welcome":
+                os.write(master, b"\x1bw")  # Alt+W opens the current welcome screen.
+                drain(master, output, 0.5)
             captured = bytes(output)
         finally:
             try:
-                os.write(master, b"\r\x11")  # Dismiss, then quit the clean buffer.
+                os.write(master, b"\r\x11" if args.view == "welcome" else b"\x11")
                 drain(master, output, 0.3)
             except OSError:
                 pass
@@ -199,8 +201,10 @@ def main() -> None:
                 process.wait(timeout=1.0)
             os.close(master)
 
-    if b"Welcome" not in captured:
+    if args.view == "welcome" and b"Welcome" not in captured:
         raise SystemExit("Did not capture the welcome dialog; check the terminal run output.")
+    if args.view == "editor" and b"\x1b[?25h" not in captured:
+        raise SystemExit("Did not capture an editor frame; check the terminal run output.")
     grid = render_terminal(captured, args.cols, args.rows)
     cell_w, cell_h = 10, 20
     image = Image.new("RGB", (args.cols * cell_w, args.rows * cell_h), DEFAULT_BG)

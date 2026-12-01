@@ -1,5 +1,15 @@
 # az — Changelog
 
+## 4.10.0
+
+- **Safer saves.** Clean tabs reload external changes without losing the cursor. Dirty tabs pause autosave and offer comparison, Save a Copy, reload, or an explicit overwrite. Saving through a symlink preserves the link, and binary files or invalid UTF-8 open read-only.
+- **Reliable recovery and autosave.** Each buffer, including Untitled, has an independent snapshot. Pending edits flush after a pause. Close and quit offer Save, Discard, or Cancel.
+- **Preview Replace in Files.** The dialog shows the scope, lets you review before/after snippets and include or exclude files, and skips anything changed since preview. Preview and apply share a 10,000-edit cap.
+- **More room in narrow terminals.** A tree drawer replaces the persistent split at 54 columns or less, long tabs keep their active label and `+` button visible, and titlebar commands take priority over the clock.
+- **Quicker navigation.** The empty workspace offers Open, Recent Files, and Shortcuts without a popup. In-file Find highlights matches, tracks the current match, and exposes case sensitivity in a two-row bar.
+- **Project conventions.** `.editorconfig` sets indentation and `.gitignore` filters the tree, Quick Open, and project search and replace. The palette can include ignored files per workspace.
+- **Terminal and performance.** Startup checks for updates without delaying the first frame. Word counts are cached and deferred during large-file edits. A Unix terminal watchdog restores settings after termination, and CI runs real-terminal regression tests.
+
 ## 4.9.0
 
 - **Single-step tree wheel in Konsole.** Repeated same-direction reports at the same tree cell within 40ms count as one wheel notch.
