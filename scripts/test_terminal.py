@@ -20,6 +20,24 @@ BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else "target/debug/az").resol
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 
 
+def raw_mode_fields(attrs):
+    # BSD PTYs can update other kernel flags and pad unused control slots.
+    # Check every field az's stty invocation changes, not opaque bookkeeping.
+    def control(index):
+        value = attrs[6][index]
+        return value if isinstance(value, int) else value[0]
+
+    return {
+        "echo": bool(attrs[3] & termios.ECHO),
+        "canonical": bool(attrs[3] & termios.ICANON),
+        "signals": bool(attrs[3] & termios.ISIG),
+        "xon": bool(attrs[0] & termios.IXON),
+        "xoff": bool(attrs[0] & termios.IXOFF),
+        "min": control(termios.VMIN),
+        "time": control(termios.VTIME),
+    }
+
+
 class Terminal:
     def __init__(self, root, *args, columns=80, environment=None):
         self.master, self.slave = pty.openpty()
@@ -105,7 +123,9 @@ class Terminal:
         assert predicate()
 
     def assert_restored(self):
-        assert termios.tcgetattr(self.slave) == self.original, "terminal settings were not restored"
+        before = raw_mode_fields(self.original)
+        after = raw_mode_fields(termios.tcgetattr(self.slave))
+        assert after == before, f"terminal modes not restored: before={before}, after={after}"
 
 
 class TerminalTests(unittest.TestCase):
@@ -155,7 +175,7 @@ class TerminalTests(unittest.TestCase):
             os.killpg(ui.proc.pid, signal.SIGTERM)
             self.assertEqual(ui.wait_for_exit(), -signal.SIGTERM)
             deadline = time.monotonic() + 5
-            while termios.tcgetattr(ui.slave) != ui.original and time.monotonic() < deadline:
+            while raw_mode_fields(termios.tcgetattr(ui.slave)) != raw_mode_fields(ui.original) and time.monotonic() < deadline:
                 time.sleep(0.02)
             ui.assert_restored()
 
