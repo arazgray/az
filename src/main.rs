@@ -22,10 +22,11 @@ mod disk;
 mod plugins;
 mod terminal_guard;
 mod workspace;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod wayland_clip;
-/// Windows has no Wayland compositor: clipboard falls back to tools + OSC52.
-#[cfg(not(unix))]
+/// The built-in Wayland transport uses Linux socket layouts and constants.
+/// Other platforms still use their clipboard tools or OSC52.
+#[cfg(not(target_os = "linux"))]
 mod wayland_clip {
     pub(crate) fn copy(_: &str) -> bool { false }
     pub(crate) fn paste() -> Option<String> { None }

@@ -5,7 +5,7 @@
 ## 1. Install & Run
 
 ```sh
-./install.sh              # prebuilt v4.10.0 package for your OS
+./install.sh              # prebuilt v4.10.1 package for your OS
 ./compile-and-install.sh  # build from source instead (installs ~/.local/bin/az)
 az --help
 az --version

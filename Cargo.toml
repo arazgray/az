@@ -1,6 +1,6 @@
 [package]
 name = "az"
-version = "4.10.0"
+version = "4.10.1"
 edition = "2021"
 authors = ["Araz Gray"]
 description = "A ridiculously fast, lightweight & sane terminal text editor built in Rust. Batteries included."

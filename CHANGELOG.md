@@ -1,6 +1,6 @@
 # az — Changelog
 
-## 4.10.0
+## 4.10.1
 
 - **Safer saves.** Clean tabs reload external changes without losing the cursor. Dirty tabs pause autosave and offer comparison, Save a Copy, reload, or an explicit overwrite. Saving through a symlink preserves the link, and binary files or invalid UTF-8 open read-only.
 - **Reliable recovery and autosave.** Each buffer, including Untitled, has an independent snapshot. Pending edits flush after a pause. Close and quit offer Save, Discard, or Cancel.
@@ -9,6 +9,7 @@
 - **Quicker navigation.** The empty workspace offers Open, Recent Files, and Shortcuts without a popup. In-file Find highlights matches, tracks the current match, and exposes case sensitivity in a two-row bar.
 - **Project conventions.** `.editorconfig` sets indentation and `.gitignore` filters the tree, Quick Open, and project search and replace. The palette can include ignored files per workspace.
 - **Terminal and performance.** Startup checks for updates without delaying the first frame. Word counts are cached and deferred during large-file edits. A Unix terminal watchdog restores settings after termination, and CI runs real-terminal regression tests.
+- **Platform clipboard backends.** The built-in Wayland transport is Linux-only. macOS continues to use `pbcopy`/`pbpaste` and OSC52. The `4.10` tag was not published as a release.
 
 ## 4.9.0
 
