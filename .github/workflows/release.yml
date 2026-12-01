@@ -31,7 +31,7 @@ jobs:
             arch: arm64
             family: linux
           # macOS Apple Silicon.
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             arch: arm64
             family: macos
