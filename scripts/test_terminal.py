@@ -20,10 +20,6 @@ BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 else "target/debug/az").resol
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[a-zA-Z]")
 
 
-def acquire_tty():
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-
 class Terminal:
     def __init__(self, root, *args, columns=80, environment=None):
         self.master, self.slave = pty.openpty()
@@ -36,9 +32,12 @@ class Terminal:
                 env.pop(key, None)
             else:
                 env[key] = value
+        # The editor normally inherits a terminal owned by the shell. If the
+        # editor owns the controlling session, Darwin revokes the slave as
+        # soon as it exits, before we can inspect the restored settings.
         self.proc = subprocess.Popen(
             [BINARY, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
-            cwd=root, env=env, start_new_session=True, preexec_fn=acquire_tty,
+            cwd=root, env=env, start_new_session=True,
         )
         self.buffer = b""
 
