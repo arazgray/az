@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise real az input, disk I/O, and raw-mode cleanup on a POSIX PTY."""
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -45,12 +46,17 @@ class Terminal:
         return self
 
     def __exit__(self, *_):
-        if self.proc.poll() is None:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-            self.proc.wait(timeout=3)
-        termios.tcsetattr(self.slave, termios.TCSANOW, self.original)
-        os.close(self.slave)
-        os.close(self.master)
+        try:
+            if self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.wait_for_exit()
+        finally:
+            termios.tcsetattr(self.slave, termios.TCSANOW, self.original)
+            os.close(self.slave)
+            os.close(self.master)
 
     def wait_for(self, needle, timeout=5):
         needle = needle.encode() if isinstance(needle, str) else needle
@@ -72,8 +78,25 @@ class Terminal:
 
     def quit(self):
         self.send(b"\x11")
-        self.proc.wait(timeout=5)
+        assert self.wait_for_exit() == 0
         self.assert_restored()
+
+    def wait_for_exit(self, timeout=5):
+        # Keep consuming terminal output during shutdown. poll() uses
+        # waitpid, including on macOS where a timed wait may use kqueue.
+        deadline = time.monotonic() + timeout
+        output = b""
+        while self.proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"az did not exit: {ANSI.sub(b'', output)[-400:]!r}")
+            if select.select([self.master], [], [], min(0.05, remaining))[0]:
+                try:
+                    output = (output + os.read(self.master, 65536))[-4096:]
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+        return self.proc.returncode
 
     def wait_idle(self, predicate, timeout=5):
         deadline = time.monotonic() + timeout
@@ -131,7 +154,7 @@ class TerminalTests(unittest.TestCase):
             ui.send(b"\x13", "Compare with disk")
             self.assertEqual(self.file.read_text(), "external edit\n")
             os.killpg(ui.proc.pid, signal.SIGTERM)
-            ui.proc.wait(timeout=5)
+            self.assertEqual(ui.wait_for_exit(), -signal.SIGTERM)
             deadline = time.monotonic() + 5
             while termios.tcgetattr(ui.slave) != ui.original and time.monotonic() < deadline:
                 time.sleep(0.02)
